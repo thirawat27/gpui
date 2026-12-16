@@ -101,7 +101,6 @@ impl RenderTargetKind {
 pub struct D3D11Renderer {
     target: RenderTargetKind,
     atlas: Arc<DirectXAtlas>,
-    devices: Option<DirectXRendererDevices>,
     resources: Option<DirectXResources>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
@@ -117,10 +116,13 @@ pub struct D3D11Renderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+
+    /// Declared last because dropping it flushes the context, which has to happen
+    /// after the fields above release their resources.
+    devices: Option<DirectXRendererDevices>,
 }
 
 /// Direct3D objects
-#[derive(Clone)]
 pub(crate) struct DirectXRendererDevices {
     pub(crate) adapter: IDXGIAdapter1,
     pub(crate) dxgi_factory: IDXGIFactory6,
@@ -212,6 +214,28 @@ impl DirectXRendererDevices {
             dxgi_device,
             annotation,
         })
+    }
+}
+
+impl Drop for DirectXRendererDevices {
+    /// Lets D3D11 destroy the renderer's resources. The context keeps whatever it
+    /// has bound alive, and only destroys released objects at the next flush or
+    /// present, which may never come if no other window draws.
+    fn drop(&mut self) {
+        let context = &self.device_context;
+        // SAFETY: the context is alive, and each renderer binds these slots again
+        // before it draws. `ClearState` would also reset the rasterizer state, which
+        // renderers sharing the context only set when they create their resources.
+        unsafe {
+            context.OMSetRenderTargets(None, None);
+            context.VSSetShaderResources(0, Some(&[const { None }; 4]));
+            context.PSSetShaderResources(0, Some(&[const { None }; 4]));
+            context.VSSetConstantBuffers(0, Some(&[const { None }; 2]));
+            context.PSSetConstantBuffers(0, Some(&[None]));
+            context.VSSetShader(None, None);
+            context.PSSetShader(None, None);
+            context.Flush();
+        }
     }
 }
 
