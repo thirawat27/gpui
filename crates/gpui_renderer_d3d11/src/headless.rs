@@ -318,6 +318,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "bench-support")]
     fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: gpui::Hsla) -> gpui::Quad {
         use gpui::{BorderStyle, Bounds, ContentMask, Corners, Edges, Point, Quad};
 
@@ -343,77 +344,64 @@ mod tests {
         }
     }
 
-    /// A scene whose draw leaves resources in every slot the renderer binds.
-    fn quad_and_path_scene() -> Scene {
+    /// Returns every resource that drawing left bound to the context.
+    fn bound_resources(
+        context: &ID3D11DeviceContext,
+    ) -> windows::core::Result<Vec<ID3D11DeviceChild>> {
+        let (mut target, mut depth) = ([None], None);
+        let (mut views, mut buffers) = ([const { None }; 8], [const { None }; 4]);
+        let (mut vertex_shader, mut pixel_shader) = (None, None);
+        // SAFETY: each getter writes at most the length of the slice it is given.
+        unsafe {
+            context.OMGetRenderTargets(Some(&mut target), Some(&mut depth));
+            context.VSGetShaderResources(0, Some(&mut views[..4]));
+            context.PSGetShaderResources(0, Some(&mut views[4..]));
+            context.VSGetConstantBuffers(0, Some(&mut buffers[..2]));
+            context.PSGetConstantBuffers(0, Some(&mut buffers[2..]));
+            context.VSGetShader(&mut vertex_shader, None, None);
+            context.PSGetShader(&mut pixel_shader, None, None);
+        }
+        (target.iter().flatten().map(Interface::cast))
+            .chain(depth.iter().map(Interface::cast))
+            .chain(views.iter().flatten().map(Interface::cast))
+            .chain(buffers.iter().flatten().map(Interface::cast))
+            .chain(vertex_shader.iter().map(Interface::cast))
+            .chain(pixel_shader.iter().map(Interface::cast))
+            .collect()
+    }
+
+    #[test]
+    fn dropping_a_renderer_destroys_its_resources_without_another_frame() -> Result<()> {
         use gpui::{Bounds, ContentMask, PaintedPath, PathBuilder, point, px, size};
 
-        let mut builder = PathBuilder::fill();
-        builder.move_to(point(px(4.), px(4.)));
-        builder.line_to(point(px(28.), px(4.)));
-        builder.line_to(point(px(16.), px(28.)));
-        builder.close();
+        const MARKER: GUID = GUID::from_u128(0x6d0f4b0e_39d5_4a53_9d0c_0b7f0f6a3920);
+
+        // Paths bind the most resources: their curves and paints as well as instances.
+        let mut triangle = PathBuilder::fill();
+        triangle.move_to(point(px(4.), px(4.)));
+        triangle.line_to(point(px(28.), px(4.)));
+        triangle.line_to(point(px(16.), px(28.)));
+        triangle.close();
         let content_mask = ContentMask {
             bounds: Bounds::new(point(px(0.), px(0.)), size(px(32.), px(32.))),
         };
-
         let mut scene = Scene::default();
-        scene.insert_primitive(solid_quad(0.0, 0.0, 32.0, 32.0, gpui::red()));
         scene.insert_primitive(PaintedPath::new(
-            builder.build().unwrap(),
+            triangle.build()?,
             1.,
             content_mask,
             gpui::blue().into(),
         ));
         scene.finish();
-        scene
-    }
-
-    /// Returns the objects bound to the context that belong to a renderer.
-    fn bound_resources(context: &ID3D11DeviceContext) -> Vec<ID3D11DeviceChild> {
-        fn push<T: Interface>(resources: &mut Vec<ID3D11DeviceChild>, bound: &[Option<T>]) {
-            resources.extend(bound.iter().flatten().map(|bound| bound.cast().unwrap()));
-        }
-
-        let mut resources = Vec::new();
-        let (mut target, mut depth) = ([None], None);
-        let (mut vertex_views, mut pixel_views) = ([const { None }; 4], [const { None }; 4]);
-        let (mut vertex_buffers, mut pixel_buffers) = ([const { None }; 2], [const { None }; 2]);
-        let (mut vertex_shader, mut pixel_shader) = (None, None);
-        // SAFETY: every getter writes at most the length of the array it is given.
-        unsafe {
-            context.OMGetRenderTargets(Some(&mut target), Some(&mut depth));
-            context.VSGetShaderResources(0, Some(&mut vertex_views));
-            context.PSGetShaderResources(0, Some(&mut pixel_views));
-            context.VSGetConstantBuffers(0, Some(&mut vertex_buffers));
-            context.PSGetConstantBuffers(0, Some(&mut pixel_buffers));
-            context.VSGetShader(&mut vertex_shader, None, None);
-            context.PSGetShader(&mut pixel_shader, None, None);
-        }
-        push(&mut resources, &target);
-        push(&mut resources, &[depth]);
-        push(&mut resources, &vertex_views);
-        push(&mut resources, &pixel_views);
-        push(&mut resources, &vertex_buffers);
-        push(&mut resources, &pixel_buffers);
-        push(&mut resources, &[vertex_shader]);
-        push(&mut resources, &[pixel_shader]);
-        resources
-    }
-
-    #[test]
-    fn dropping_a_renderer_destroys_its_resources_without_another_frame() -> Result<()> {
-        const MARKER: GUID = GUID::from_u128(0x6d0f4b0e_39d5_4a53_9d0c_0b7f0f6a3920);
 
         let devices = DirectXDevices::new()?;
-        let context = &devices.device_context;
         let mut renderer =
             D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())?;
         renderer.try_resize(device_size(32, 32))?;
-        renderer.render(&quad_and_path_scene(), CLEAR_COLOR)?;
+        renderer.render(&scene, CLEAR_COLOR)?;
 
-        // Objects hold a reference to their private data until D3D11 destroys
+        // Resources hold a reference to their private data until D3D11 destroys
         // them, so the marker's reference count tells how many are left.
-        // Any COM object that nothing else references can be the marker.
         // SAFETY: the call has no preconditions.
         let marker: IUnknown = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }?.cast()?;
         let reference_count = || {
@@ -422,7 +410,11 @@ mod tests {
             unsafe { (Interface::vtable(&*reference).Release)(Interface::as_raw(&*reference)) }
         };
         let unmarked = reference_count();
-        for resource in bound_resources(context) {
+        let resources = bound_resources(&devices.device_context)?;
+        // The render target and depth views, three buffer views and a shader for each
+        // stage, two vertex constant buffers and a pixel one.
+        assert_eq!(resources.len(), 13);
+        for resource in resources {
             // SAFETY: both objects are alive, and the resource keeps its own reference.
             unsafe { resource.SetPrivateDataInterface(&MARKER, &marker) }?;
         }
