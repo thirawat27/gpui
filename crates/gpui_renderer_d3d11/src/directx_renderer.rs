@@ -41,8 +41,9 @@ use windows::{
                 D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState,
                 ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
                 ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11PixelShader,
-                ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
-                ID3D11Texture2D, ID3D11VertexShader, ID3DUserDefinedAnnotation,
+                ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
+                ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+                ID3DUserDefinedAnnotation,
             },
             DirectComposition::{
                 DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
@@ -160,6 +161,7 @@ struct DirectXRenderPipelines {
 }
 
 struct DirectXGlobalElements {
+    rasterizer: ID3D11RasterizerState,
     global_params_buffer: Option<ID3D11Buffer>,
     batch_params_buffer: Option<ID3D11Buffer>,
     sampler: Option<ID3D11SamplerState>,
@@ -222,19 +224,11 @@ impl Drop for DirectXRendererDevices {
     /// has bound alive, and only destroys released objects at the next flush or
     /// present, which may never come if no other window draws.
     fn drop(&mut self) {
-        let context = &self.device_context;
-        // SAFETY: the context is alive, and each renderer binds these slots again
-        // before it draws. `ClearState` would also reset the rasterizer state, which
-        // renderers sharing the context only set when they create their resources.
+        // SAFETY: the immediate context is still alive and each renderer binds
+        // its own pipeline state before drawing on this shared context.
         unsafe {
-            context.OMSetRenderTargets(None, None);
-            context.VSSetShaderResources(0, Some(&[const { None }; 4]));
-            context.PSSetShaderResources(0, Some(&[const { None }; 4]));
-            context.VSSetConstantBuffers(0, Some(&[const { None }; 2]));
-            context.PSSetConstantBuffers(0, Some(&[None]));
-            context.VSSetShader(None, None);
-            context.PSSetShader(None, None);
-            context.Flush();
+            self.device_context.ClearState();
+            self.device_context.Flush();
         }
     }
 }
@@ -392,6 +386,7 @@ impl D3D11Renderer {
                 Some(slice::from_ref(&resources.render_target_view)),
                 resources.depth_stencil_view.as_ref(),
             );
+            device_context.RSSetState(&self.globals.rasterizer);
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
             device_context
                 .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
@@ -433,27 +428,24 @@ impl D3D11Renderer {
     fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
         let target = self.target;
 
-        unsafe {
-            #[cfg(debug_assertions)]
-            if let Some(devices) = &self.devices {
-                report_live_objects(&devices.device)
-                    .context("Failed to report live objects after device lost")
-                    .log_err();
-            }
+        #[cfg(debug_assertions)]
+        let old_device = self.devices.as_ref().map(|devices| devices.device.clone());
+        #[cfg(debug_assertions)]
+        if let Some(device) = &old_device {
+            report_live_objects(device)
+                .context("Failed to report live objects after device lost")
+                .log_err();
+        }
 
-            self.resources.take();
-            if let Some(devices) = &self.devices {
-                devices.device_context.OMSetRenderTargets(None, None);
-                devices.device_context.ClearState();
-                devices.device_context.Flush();
-                #[cfg(debug_assertions)]
-                report_live_objects(&devices.device)
-                    .context("Failed to report live objects after device lost")
-                    .log_err();
-            }
+        self.resources.take();
+        self.direct_composition.take();
+        self.devices.take();
 
-            self.direct_composition.take();
-            self.devices.take();
+        #[cfg(debug_assertions)]
+        if let Some(device) = old_device {
+            report_live_objects(&device)
+                .context("Failed to report live objects after device lost")
+                .log_err();
         }
 
         let devices =
@@ -1075,7 +1067,6 @@ impl DirectXResources {
             depth_stencil_view,
             viewport,
         ) = create_resources(devices, swap_chain.as_ref(), width, height)?;
-        set_rasterizer_state(&devices.device, &devices.device_context)?;
 
         Ok(Self {
             swap_chain,
@@ -1227,6 +1218,7 @@ impl DirectXGlobalElements {
         };
 
         Ok(Self {
+            rasterizer: create_rasterizer_state(device)?,
             global_params_buffer,
             batch_params_buffer,
             sampler,
@@ -1690,7 +1682,7 @@ fn create_depth_stencil_texture_and_view(
 }
 
 #[inline]
-fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
+fn create_rasterizer_state(device: &ID3D11Device) -> Result<ID3D11RasterizerState> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
         CullMode: D3D11_CULL_NONE,
@@ -1703,13 +1695,10 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };
-    let rasterizer_state = unsafe {
-        let mut state = None;
-        device.CreateRasterizerState(&desc, Some(&mut state))?;
-        state.unwrap()
-    };
-    unsafe { device_context.RSSetState(&rasterizer_state) };
-    Ok(())
+    let mut state = None;
+    // SAFETY: the descriptor and output slot are valid for the duration of the call.
+    unsafe { device.CreateRasterizerState(&desc, Some(&mut state))? };
+    state.context("Creating rasterizer state returned no state")
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
