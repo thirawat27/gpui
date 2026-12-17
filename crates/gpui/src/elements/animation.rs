@@ -12,7 +12,9 @@ use smallvec::SmallVec;
 /// An animation that can be applied to an element.
 #[derive(Clone)]
 pub struct Animation {
-    /// The amount of time for which this animation should run
+    /// The amount of time for which this animation should run.
+    /// At zero, a oneshot animation renders its end state right away, and a
+    /// repeating one stays at its start state.
     pub duration: Duration,
     /// Whether to repeat this animation when it finishes
     pub oneshot: bool,
@@ -450,8 +452,13 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 } else {
                     now - state.start
                 };
-                let mut delta = elapsed.as_secs_f32() / duration.as_secs_f32();
-                let mut finished = delta > 1.0;
+                // Without a duration there is no time to divide by: the cycle is already over.
+                let mut delta = if duration.is_zero() {
+                    1.0
+                } else {
+                    elapsed.as_secs_f32() / duration.as_secs_f32()
+                };
+                let mut finished = duration.is_zero() || delta > 1.0;
                 let mut next_step = None;
                 if let Some(steps) = self.animations[animation_ix].steps
                     && !duration.is_zero()
@@ -481,6 +488,8 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                         delta = 1.0;
                     } else {
                         delta %= 1.0;
+                        // Every later frame would look the same.
+                        done = duration.is_zero();
                     }
                 }
                 (animation_ix, delta, done, next_step)
@@ -1051,6 +1060,44 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(rendered_deltas.borrow().last(), Some(&0.25));
+    }
+
+    #[gpui::test]
+    fn test_zero_duration_oneshot_renders_its_end_state(cx: &mut TestAppContext) {
+        let instant = || Animation::new(Duration::ZERO);
+        for animation in [
+            instant(),
+            instant().with_steps(4),
+            instant().with_max_fps(10.),
+        ] {
+            let (rendered_deltas, window) = open_test_window_with_animations(cx, vec![animation]);
+            assert_eq!(*rendered_deltas.borrow(), vec![1.0]);
+            assert_eq!(simulate_next_frame(&window, cx), 0);
+        }
+    }
+
+    #[gpui::test]
+    fn test_zero_duration_repeat_stays_at_its_start_state(cx: &mut TestAppContext) {
+        let instant = || Animation::new(Duration::ZERO);
+        for animation in [instant().repeat(), instant().repeat_synced()] {
+            let (rendered_deltas, window) = open_test_window_with_animations(cx, vec![animation]);
+            assert_eq!(*rendered_deltas.borrow(), vec![0.0]);
+            assert_eq!(simulate_next_frame(&window, cx), 0);
+        }
+    }
+
+    #[gpui::test]
+    fn test_zero_duration_animation_hands_off_to_the_next(cx: &mut TestAppContext) {
+        let (rendered_deltas, window) = open_test_window_with_animations(
+            cx,
+            vec![Animation::new(Duration::ZERO), one_second()],
+        );
+        assert_eq!(*rendered_deltas.borrow(), vec![1.0]);
+
+        assert!(simulate_next_frame(&window, cx) > 0);
+        cx.executor().advance_clock(Duration::from_millis(500));
+        assert!(simulate_next_frame(&window, cx) > 0);
+        assert_eq!(*rendered_deltas.borrow(), vec![1.0, 0.0, 0.5]);
     }
 
     #[gpui::test]
