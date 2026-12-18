@@ -85,6 +85,55 @@ impl Animation {
         self.steps = NonZeroUsize::new(steps);
         self
     }
+
+    fn frame(&self, start: Instant, now: Instant, cx: &App) -> (f32, NextFrame) {
+        if cx.reduce_motion() || self.duration.is_zero() {
+            return (if self.oneshot { 1.0 } else { 0.0 }, NextFrame::Done);
+        }
+
+        let elapsed = if self.synced {
+            let elapsed = now - cx.synced_animation_epoch;
+            // Reduce modulo the duration before f32 conversion, which loses sub-second precision at scale.
+            Duration::from_nanos((elapsed.as_nanos() % self.duration.as_nanos()) as u64)
+        } else {
+            now - start
+        };
+
+        if let Some(steps) = self.steps {
+            // Steps rarely start on a whole nanosecond, so count them in integers.
+            let (elapsed, duration) = (elapsed.as_nanos(), self.duration.as_nanos());
+            let steps = steps.get() as u128;
+            let step = elapsed * steps / duration;
+            if self.oneshot && step >= steps {
+                return (1.0, NextFrame::Done);
+            }
+            let delta = (step % steps) as f32 / steps as f32;
+            let starts_in = ((step + 1) * duration).div_ceil(steps) - elapsed;
+            let deadline = now + Duration::from_nanos(starts_in as u64);
+            return (delta, NextFrame::At(deadline));
+        }
+
+        let mut delta = elapsed.as_secs_f32() / self.duration.as_secs_f32();
+        if delta > 1.0 {
+            if self.oneshot {
+                return (1.0, NextFrame::Done);
+            }
+            delta %= 1.0;
+        }
+        let next = match self.max_fps {
+            Some(fps) if fps.is_finite() && fps > 0.0 => {
+                NextFrame::At(now + Duration::from_secs_f32(1.0 / fps))
+            }
+            _ => NextFrame::Immediate,
+        };
+        (delta, next)
+    }
+}
+
+enum NextFrame {
+    Done,
+    Immediate,
+    At(Instant),
 }
 
 /// An extension trait for adding the animation wrapper to both Elements and Components
@@ -431,89 +480,33 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 animation_ix: 0,
                 wake: None,
             });
-            let (animation_ix, delta, done, next_step) = if cx.reduce_motion() {
-                let animation_ix = self.animations.len() - 1;
-                let delta = if self.animations[animation_ix].oneshot {
-                    1.0
-                } else {
-                    0.0
-                };
-                (animation_ix, delta, true, None)
+            let last = self.animations.len() - 1;
+            let animation_ix = if cx.reduce_motion() {
+                last
             } else {
                 // The chain can be shorter than on the render that handed off to this index.
-                state.animation_ix = state.animation_ix.min(self.animations.len() - 1);
-                let animation_ix = state.animation_ix;
-                let duration = self.animations[animation_ix].duration;
-
-                let elapsed = if self.animations[animation_ix].synced && !duration.is_zero() {
-                    let elapsed = now - cx.synced_animation_epoch;
-                    // Reduce modulo the duration before f32 conversion, which loses sub-second precision at scale.
-                    Duration::from_nanos((elapsed.as_nanos() % duration.as_nanos()) as u64)
-                } else {
-                    now - state.start
-                };
-                // Without a duration there is no time to divide by: the cycle is already over.
-                let mut delta = if duration.is_zero() {
-                    1.0
-                } else {
-                    elapsed.as_secs_f32() / duration.as_secs_f32()
-                };
-                let mut finished = duration.is_zero() || delta > 1.0;
-                let mut next_step = None;
-                if let Some(steps) = self.animations[animation_ix].steps
-                    && !duration.is_zero()
-                {
-                    // Steps rarely start on a whole nanosecond, so count them in integers.
-                    let (elapsed, duration) = (elapsed.as_nanos(), duration.as_nanos());
-                    let steps = steps.get() as u128;
-                    let step = elapsed * steps / duration;
-                    delta = (step % steps) as f32 / steps as f32;
-                    finished = self.animations[animation_ix].oneshot && step >= steps;
-                    if !finished {
-                        let starts_in = ((step + 1) * duration).div_ceil(steps) - elapsed;
-                        next_step = Some(now + Duration::from_nanos(starts_in as u64));
-                    }
-                }
-
-                let mut done = false;
-                if finished {
-                    if self.animations[animation_ix].oneshot {
-                        if animation_ix >= self.animations.len() - 1 {
-                            done = true;
-                        } else {
-                            state.start = now;
-                            state.animation_ix += 1;
-                            state.wake = None;
-                        }
-                        delta = 1.0;
-                    } else {
-                        delta %= 1.0;
-                        // Every later frame would look the same.
-                        done = duration.is_zero();
-                    }
-                }
-                (animation_ix, delta, done, next_step)
+                state.animation_ix = state.animation_ix.min(last);
+                state.animation_ix
             };
-            let delta = (self.animations[animation_ix].easing)(delta);
+            let animation = &self.animations[animation_ix];
+            let (delta, next) = animation.frame(state.start, now, cx);
+            let delta = (animation.easing)(delta);
 
             debug_assert!(delta.is_finite(), "animated value should be finite");
 
             let element = self.element.take().expect("should only be called once");
             let mut element = (self.animator)(element, animation_ix, delta).into_any_element();
 
-            if let Some(next_step) = next_step {
-                state.render_at(next_step, window, cx);
-            } else if !done {
-                // A hand-off requests the next frame, so the next animation's cap counts from its
-                // first render, as it does after mounting. A stepped animation has no cap.
-                let animation = &self.animations[animation_ix];
-                let handed_off = state.animation_ix != animation_ix;
-                match animation.max_fps.filter(|_| animation.steps.is_none()) {
-                    Some(max_fps) if max_fps.is_finite() && max_fps > 0.0 && !handed_off => {
-                        state.render_at(now + Duration::from_secs_f32(1.0 / max_fps), window, cx)
-                    }
-                    _ => window.request_animation_frame(),
+            match next {
+                NextFrame::Done if animation.oneshot && animation_ix < last => {
+                    state.start = now;
+                    state.animation_ix += 1;
+                    state.wake = None;
+                    window.request_animation_frame();
                 }
+                NextFrame::Done => {}
+                NextFrame::Immediate => window.request_animation_frame(),
+                NextFrame::At(deadline) => state.render_at(deadline, window, cx),
             }
 
             ((element.request_layout(window, cx), element), state)
@@ -1063,26 +1056,23 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_zero_duration_oneshot_renders_its_end_state(cx: &mut TestAppContext) {
+    fn test_zero_duration_animation_renders_once(cx: &mut TestAppContext) {
         let instant = || Animation::new(Duration::ZERO);
-        for animation in [
-            instant(),
-            instant().with_steps(4),
-            instant().with_max_fps(10.),
+        for (animation, expected) in [
+            (instant(), 1.0),
+            (instant().with_steps(4), 1.0),
+            (instant().with_max_fps(10.), 1.0),
+            (instant().repeat(), 0.0),
+            (instant().repeat_synced(), 0.0),
+            (instant().repeat().with_max_fps(10.), 0.0),
         ] {
             let (rendered_deltas, window) = open_test_window_with_animations(cx, vec![animation]);
-            assert_eq!(*rendered_deltas.borrow(), vec![1.0]);
+            assert_eq!(*rendered_deltas.borrow(), [expected]);
             assert_eq!(simulate_next_frame(&window, cx), 0);
-        }
-    }
 
-    #[gpui::test]
-    fn test_zero_duration_repeat_stays_at_its_start_state(cx: &mut TestAppContext) {
-        let instant = || Animation::new(Duration::ZERO);
-        for animation in [instant().repeat(), instant().repeat_synced()] {
-            let (rendered_deltas, window) = open_test_window_with_animations(cx, vec![animation]);
-            assert_eq!(*rendered_deltas.borrow(), vec![0.0]);
-            assert_eq!(simulate_next_frame(&window, cx), 0);
+            cx.executor().advance_clock(Duration::from_millis(105));
+            cx.run_until_parked();
+            assert_eq!(*rendered_deltas.borrow(), [expected]);
         }
     }
 
