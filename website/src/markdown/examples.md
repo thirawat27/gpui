@@ -18,6 +18,7 @@ impl Render for Counter {
             .child(format!("Count: {}", self.count))
             .child(
                 div()
+                    .id("increment")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.count += 1;
                         cx.notify();
@@ -29,7 +30,7 @@ impl Render for Counter {
 ```
 
 The handler mutates the view's state, then calls `cx.notify()` to request a new render; changing a field alone does not do that.
-Visit the full [counter and testing example](https://github.com/zed-industries/zed/blob/main/crates/gpui/examples/testing.rs) to see the complete app, including keyboard interactions and tests.
+Visit the full [counter and testing example](https://github.com/zed-industries/gpui/blob/main/crates/gpui/examples/testing.rs) to see the complete app, including keyboard interactions and tests.
 
 ## Layout and styling
 
@@ -74,7 +75,7 @@ div()
     .child(content.col_span(3))
 ```
 
-This [grid layout example](https://github.com/zed-industries/zed/blob/main/crates/gpui/examples/grid_layout.rs) uses a five-column grid for a wide layout and switches to a stacked flex layout when its container becomes narrow.
+This [grid layout example](https://github.com/zed-industries/gpui/blob/main/crates/gpui/examples/grid_layout.rs) uses a five-column grid for a wide layout and switches to a stacked flex layout when its container becomes narrow.
 That switch is written with GPUI's `container_query`, which is naturally inspired by the CSS counterpart.
 
 ## Events and application logic
@@ -89,6 +90,7 @@ actions!(counter, [Increment]);
 
 struct Counter {
     count: i32,
+    focus_handle: FocusHandle,
 }
 
 impl Counter {
@@ -101,24 +103,36 @@ impl Counter {
 impl Render for Counter {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .track_focus(&self.focus_handle)
             .key_context("Counter")
             .on_action(cx.listener(Self::increment))
+            .child(self.count.to_string())
     }
 }
 
-fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("up", Increment, Some("Counter"))]);
+fn build_counter(window: &mut Window, cx: &mut App) -> Entity<Counter> {
+    let focus_handle = cx.focus_handle();
+    window.focus(&focus_handle, cx);
+    cx.new(|_| Counter { count: 0, focus_handle })
 }
 ```
 
-`key_context` scopes where the binding applies.
-See the [key dispatch guide](https://github.com/zed-industries/zed/blob/main/crates/gpui/docs/key_dispatch.md) for more details.
+Register the binding once at startup and pass `build_counter` to `open_window`:
+
+```rust
+cx.bind_keys([KeyBinding::new("up", Increment, Some("Counter"))]);
+cx.open_window(WindowOptions::default(), build_counter)
+    .detach_and_log_err(cx);
+```
+
+`build_counter` gives the counter focus. The `"Counter"` key context limits the Up arrow binding to the counter’s focus path.
+See [Actions and Key Bindings](/docs/concepts/actions/) for more details.
 Keep slow work, such as disk or network I/O, off the UI thread.
 
 ## Accessibility
 
 Similar to the web, you are responsible for making custom controls accessible in GPUI.
-GPUI uses AccessKit to expose an accessibility tree; see the [accessibility guide](https://github.com/zed-industries/zed/blob/main/crates/gpui/src/_accessibility.rs).
+GPUI uses AccessKit to expose an accessibility tree; see the [accessibility guide](/docs/app/accessibility/).
 
 ## Try it out
 
@@ -129,4 +143,4 @@ Try building a project dashboard.
 This gives you a chance to practice displaying projects in a scrollable list, filtering them with a text field, and opening or revealing details for each row.
 It brings together input, state, event handling, and list rendering without requiring a large application.
 
-For runnable starting points, see [hello world](https://github.com/zed-industries/zed/blob/main/crates/gpui/examples/hello_world.rs), [input](https://github.com/zed-industries/zed/blob/main/crates/gpui/examples/input.rs), and the full [GPUI examples directory](https://github.com/zed-industries/zed/tree/main/crates/gpui/examples).
+For runnable starting points, see [hello world](https://github.com/zed-industries/gpui/blob/main/crates/gpui/examples/hello_world.rs), [input](https://github.com/zed-industries/gpui/blob/main/crates/gpui/examples/input.rs), and the full [GPUI examples directory](https://github.com/zed-industries/gpui/tree/main/crates/gpui/examples).

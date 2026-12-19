@@ -6,6 +6,9 @@ publish.workspace = true
 license = "Apache-2.0"
 description = "Selects the GPUI platform backend for the current target"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "gui", "platform", "windowing"]
+categories = ["gui"]
 readme = "README.md"
 
 [lints]
@@ -33,6 +36,16 @@ test-support = ["gpui/test-support", "gpui_platform_macos/test-support", "gpui_p
 runtime_shaders = ["gpui_platform_macos/runtime_shaders", "gpui_platform_ios/runtime_shaders"]
 wayland = ["gpui_platform_linux/wayland"]
 x11 = ["gpui_platform_linux/x11"]
+
+[[test]]
+name = "native"
+path = "tests/native/main.rs"
+harness = false
+
+[[test]]
+name = "lifecycle"
+path = "tests/lifecycle/main.rs"
+harness = false
 
 [[bench]]
 name = "atlas_upload"
@@ -85,6 +98,14 @@ criterion.workspace = true
 # `cargo test --workspace` doesn't enable features on its own. Not `test-support`: benchmarks
 # share dev-dependencies and must not build with it.
 gpui_platform = { workspace = true, features = ["headless-renderer", "text-system"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
+async-io.workspace = true
+async-process.workspace = true
+futures.workspace = true
+gpui_macros.workspace = true
+inventory.workspace = true
+libtest-mimic = "0.8.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform_macos.workspace = true

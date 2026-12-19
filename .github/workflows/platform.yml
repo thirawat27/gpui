@@ -5,7 +5,6 @@ on:
     # The caller selects the platforms a change can affect.
     inputs:
       linux: { type: boolean, required: true }
-      windows: { type: boolean, required: true }
       web: { type: boolean, required: true }
       ios: { type: boolean, default: false }
       freebsd: { type: boolean, default: false }
@@ -27,7 +26,7 @@ env:
 jobs:
   linux:
     if: inputs.linux
-    name: Linux ${{ matrix.backend }} window
+    name: Linux ${{ matrix.backend }} window integration tests
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     strategy:
@@ -35,9 +34,9 @@ jobs:
       matrix:
         include:
           - backend: x11
-            packages: xvfb xauth
+            packages: xvfb xauth openbox xdotool xclip x11-xkb-utils x11-utils
           - backend: wayland
-            packages: sway
+            packages: sway wtype wl-clipboard
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
@@ -58,15 +57,15 @@ jobs:
           read -r -a packages <<< "$PACKAGES"
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers "${packages[@]}"
       # Checking the whole workspace would unify the two backends via defaults,
-      # and the smoke's example build adds the dev-dependencies' features.
+      # and building the tests adds the dev-dependencies' features.
       - name: Check the backend in isolation
         env:
           BACKEND: ${{ matrix.backend }}
         run: cargo check --locked -p gpui_platform --no-default-features --features "$BACKEND"
-      - name: Exercise the window and presentation loop
+      - name: Run native window and lifecycle tests
         env:
           BACKEND: ${{ matrix.backend }}
-        run: bash .github/scripts/linux-window-smoke.sh "$BACKEND"
+        run: bash .github/scripts/linux-window-tests.sh "$BACKEND"
 
   freebsd:
     if: inputs.freebsd
@@ -92,7 +91,7 @@ jobs:
           cache-after-prepare-key-suffix: ${{ hashFiles('rust-toolchain.toml', '.github/workflows/platform.yml') }}
           prepare: |
             set -eu
-            pkg install -y bash dbus fontconfig git-lite libX11 libxkbcommon mesa-dri pkgconf rustup-init sway vulkan-loader wayland xorg-vfbserver
+            pkg install -y bash dbus fontconfig git-lite libX11 libxkbcommon mesa-dri openbox pkgconf rustup-init setxkbmap sway vulkan-loader wayland wl-clipboard wtype xclip xdotool xorg-vfbserver xprop
             rustup-init -y --profile minimal --default-toolchain none --no-modify-path
             "$HOME/.cargo/bin/cargo" --version
           run: |
@@ -103,42 +102,9 @@ jobs:
             freebsd-version -ku
             cargo build --locked -p gpui_platform --no-default-features
             cargo test --locked -p gpui_platform_linux --no-default-features --features x11 --lib
-            bash .github/scripts/linux-window-smoke.sh x11
+            bash .github/scripts/linux-window-tests.sh x11
             cargo test --locked -p gpui_platform_linux --no-default-features --features wayland --lib
-            bash .github/scripts/linux-window-smoke.sh wayland
-
-  windows:
-    if: inputs.windows
-    name: Windows window
-    runs-on: windows-2022
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/ci-setup
-        with: *cache
-      - name: Build the window smoke example with MSVC
-        shell: pwsh
-        run: cargo build --locked -p gpui_platform --no-default-features --example platform_smoke
-      - name: Open and close a window in the runner's desktop session
-        timeout-minutes: 2
-        shell: pwsh
-        run: |
-          $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
-          $stderr = Join-Path $env:RUNNER_TEMP 'platform-smoke.stderr'
-          $smoke = Start-Process -FilePath (Join-Path $target 'debug/examples/platform_smoke.exe') -NoNewWindow -PassThru -RedirectStandardError $stderr
-          try {
-            if (-not $smoke.WaitForExit(45000)) {
-              throw 'GPUI did not close its Windows smoke window within 45 seconds.'
-            }
-            $diagnostic = Get-Content -Raw $stderr
-            if ($diagnostic) { Write-Host $diagnostic }
-            exit $smoke.ExitCode
-          } finally {
-            if (-not $smoke.HasExited) { $smoke.Kill($true) }
-            $smoke.Dispose()
-          }
+            bash .github/scripts/linux-window-tests.sh wayland
 
   wasm:
     if: inputs.web
@@ -188,11 +154,11 @@ jobs:
           tools="$RUNNER_TEMP/gpui-web-tools"
           mkdir -p "$tools"
           cd "$tools"
-          curl --fail --silent --show-error --location --retry 3 --output trunk.tar.gz \
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors --output trunk.tar.gz \
             "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz"
           echo "$TRUNK_SHA256  trunk.tar.gz" | sha256sum --check
           tar -xzf trunk.tar.gz
-          curl --fail --silent --show-error --location --retry 3 --output chrome.zip \
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors --output chrome.zip \
             "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-linux64.zip"
           echo "$CHROME_SHA256  chrome.zip" | sha256sum --check
           unzip -q chrome.zip
@@ -200,6 +166,24 @@ jobs:
           ./chrome-linux64/chrome --version
           echo "$tools" >> "$GITHUB_PATH"
           echo "CHROME_BINARY=$tools/chrome-linux64/chrome" >> "$GITHUB_ENV"
+      # The gallery builds std from source. A fresh rustup install makes even
+      # unchanged rust-src files newer than the cached build, so Cargo rebuilds
+      # std and everything that uses it. Restore timestamps only for an identical
+      # source tree on a disposable runner, never for the checkout.
+      - name: Match rust-src timestamps to the cached gallery build
+        if: runner.environment == 'github-hosted'
+        working-directory: crates/gpui_platform_web/examples/hello_web
+        shell: bash
+        run: |
+          src="$(rustc --print sysroot)/lib/rustlib/src/rust/library"
+          digest=$(tar -C "$src" --sort=name --mtime=@0 -cf - . | sha256sum)
+          stamp=target/rust-src.sha256
+          if [[ -f "$stamp" && "$(<"$stamp")" == "$digest" ]]; then
+            find "$src" -type f -exec touch -r "$stamp" {} +
+          else
+            mkdir -p target
+            echo "$digest" > "$stamp"
+          fi
       - name: Build atomic Wasm and run browser tests
         run: bash .github/scripts/web-browser-smoke.sh
       - name: Upload browser diagnostics

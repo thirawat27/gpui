@@ -93,7 +93,12 @@ fn reflow(case: &&str, cx: &mut BenchAppContext) {
     cx.bench_iter(|_| batch());
 }
 
-fn shape(window: &Window, len: usize, decorated: bool) -> WrappedLine {
+fn shape(
+    window: &Window,
+    len: usize,
+    decorated: bool,
+    wrap_width: Option<gpui::Pixels>,
+) -> WrappedLine {
     let text = "abcdefgh".repeat(len / 8);
     let run = TextRun {
         len: if decorated { 8 } else { len },
@@ -124,20 +129,14 @@ fn shape(window: &Window, len: usize, decorated: bool) -> WrappedLine {
     };
     let line = window
         .text_system()
-        .shape_text(
-            text.into(),
-            px(12.),
-            &runs,
-            (len > 16).then_some(px(600.)),
-            None,
-        )
+        .shape_text(text.into(), px(12.), &runs, wrap_width, None)
         .unwrap()
         .remove(0);
     assert_eq!(
         line.runs().iter().map(|r| r.glyphs.len()).sum::<usize>(),
         len
     );
-    assert_eq!(line.wrap_boundaries().is_empty(), len == 16);
+    assert_eq!(line.wrap_boundaries().is_empty(), wrap_width.is_none());
     line
 }
 
@@ -167,16 +166,21 @@ impl Render for TextFrame {
 }
 
 fn frames() -> Vec<&'static str> {
-    vec!["labels", "wrapped", "decorated"]
+    vec!["labels", "wrapped", "decorated", "clipped"]
 }
 
 #[gpui::bench(inputs = frames(), input_name = "frame", group = "LineLayout", fps = 120)]
 fn paint(case: &&str, cx: &mut BenchAppContext) {
     let mut window = cx.add_empty_window();
     window.simulate_resize(size(px(1280.), px(800.)));
-    let len = if *case == "labels" { 16 } else { 3200 };
+    let (len, wrap_width) = match *case {
+        "labels" => (16, None),
+        "clipped" => (32_000, None),
+        "wrapped" | "decorated" => (3200, Some(px(600.))),
+        case => unreachable!("{case}"),
+    };
     let view = window.update(|window, cx| {
-        let line = Rc::new(shape(window, len, *case == "decorated"));
+        let line = Rc::new(shape(window, len, *case == "decorated", wrap_width));
         window.replace_root(cx, |_, _| TextFrame { line, renders: 0 })
     });
     cx.run_until_idle();
@@ -191,7 +195,11 @@ fn paint(case: &&str, cx: &mut BenchAppContext) {
         assert!(view.read(cx).renders > before);
         let scene = window.rendered_scene();
         let glyphs = scene.monochrome_sprites.len() + scene.subpixel_sprites.len();
-        assert_eq!(glyphs, if len == 16 { 6400 } else { len });
+        if *case == "clipped" {
+            assert!((100..300).contains(&glyphs), "{glyphs}");
+        } else {
+            assert_eq!(glyphs, if len == 16 { 6400 } else { len });
+        }
         if *case == "decorated" {
             assert!(scene.quads.len() >= 200 && scene.underlines.len() >= 200);
             let blue = gpui::Hsla::from(rgb(0x2244aa));
@@ -244,7 +252,7 @@ fn cases() -> Vec<Case> {
 fn query(case: &Case, cx: &mut BenchAppContext) {
     let Case(kind, len) = *case;
     let mut window = cx.add_empty_window();
-    let line = window.update(|window, _| shape(window, len, false));
+    let line = window.update(|window, _| shape(window, len, false, (len > 16).then_some(px(600.))));
     let height = px(18.);
     let queries = (0..256)
         .map(|i| {
@@ -284,5 +292,65 @@ fn query(case: &Case, cx: &mut BenchAppContext) {
     window.update(|window, _| window.remove_window());
 }
 
-gpui::bench_group!(benches, cache_hits, reflow, paint, query);
+// Bypass the window's glyph cache, as when measuring newly visible glyphs.
+#[gpui::bench(inputs = ["warm", "changing-size", "with-layout"], input_name = "bounds", group = "LineLayout")]
+fn glyph_bounds(case: &&str, cx: &mut BenchAppContext) {
+    let system = gpui_platform::current_text_system();
+    system
+        .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+        ))])
+        .unwrap();
+    let font_id = system.font_id(&font("IBM Plex Sans")).unwrap();
+    let text = "The quick brown fox jumps over the lazy dog. ".repeat(4);
+    let runs = [gpui::FontRun {
+        font_id,
+        len: text.len(),
+    }];
+    let layout = Arc::new(move |system: &dyn gpui::PlatformTextSystem| {
+        let line = system.layout_line(&text, px(16.), &runs);
+        assert_eq!(line.len, text.len());
+        black_box(line);
+    });
+    layout(system.as_ref());
+    let glyphs: Vec<_> = ('!'..='~')
+        .map(|ch| system.glyph_for_char(font_id, ch).unwrap())
+        .collect();
+    let measure = || {
+        for i in 0..512 {
+            let params = gpui::RenderGlyphParams {
+                font_id,
+                glyph_id: glyphs[i % glyphs.len()],
+                font_size: px(if *case == "changing-size" {
+                    16. + i as f32 / 64.
+                } else {
+                    16.
+                }),
+                scale_factor: 2.,
+                subpixel_variant: Default::default(),
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            assert!(!black_box(system.glyph_raster_bounds(&params).unwrap()).is_empty());
+        }
+    };
+    if *case == "with-layout" {
+        cx.bench_task(|cx| {
+            let system = system.clone();
+            let layout = layout.clone();
+            let task = cx.background_executor().spawn(async move {
+                for _ in 0..16 {
+                    layout(system.as_ref());
+                }
+            });
+            measure();
+            task
+        });
+    } else {
+        cx.bench_iter(|_| measure());
+    }
+}
+
+gpui::bench_group!(benches, cache_hits, reflow, paint, query, glyph_bounds);
 gpui::bench_main!(benches);

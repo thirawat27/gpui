@@ -8,7 +8,7 @@ description: Meet GPUI developers, find community projects, and learn how to con
 ## Get help {#get-help}
 
 - Ask questions or share what you’re building in [#gpui on the Zed Discord](https://discord.com/invite/zedindustries).
-- Use [Zed’s GitHub Discussions](https://github.com/zed-industries/zed/discussions) for longer questions, ideas, or project write-ups.
+- Use [GPUI’s GitHub Discussions](https://github.com/zed-industries/gpui/discussions) for longer questions, ideas, or project write-ups.
 
 Please follow the [Zed Code of Conduct](https://zed.dev/code-of-conduct).
 

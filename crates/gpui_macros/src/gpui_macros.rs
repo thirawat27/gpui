@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 mod bench;
 mod derive_action;
 mod derive_app_context;
@@ -13,7 +15,39 @@ mod test;
 mod derive_inspector_reflection;
 
 use proc_macro::TokenStream;
+use quote::quote;
 use syn::{DeriveInput, Ident};
+
+/// Registers a synchronous or async test with gpui_platform's native runner.
+/// The test may take a single `&mut AsyncApp` argument.
+/// `#[test(window_manager)]` opts into tests that manipulate the desktop.
+/// Return `libtest_mimic::Completion` to report an unsupported compositor at runtime.
+#[doc(hidden)]
+#[proc_macro_attribute]
+pub fn platform_test(args: TokenStream, input: TokenStream) -> TokenStream {
+    syn::custom_keyword!(window_manager);
+    let managed = syn::parse_macro_input!(args as Option<window_manager>).is_some();
+    let function = syn::parse_macro_input!(input as syn::ItemFn);
+    let name = &function.sig.ident;
+    let context = (!function.sig.inputs.is_empty()).then(|| quote!(cx));
+    let wait = function.sig.asyncness.map(|_| quote!(.await));
+    let run = quote!(#name(#context)#wait);
+    let run = match function.sig.output {
+        syn::ReturnType::Default => quote! { #run; libtest_mimic::Completion::Completed },
+        syn::ReturnType::Type(..) => run,
+    };
+    quote! {
+        #function
+        inventory::submit! {
+            crate::NativeTest {
+                name: concat!(module_path!(), "::", stringify!(#name)),
+                window_manager: #managed,
+                run: |cx| Box::pin(async move { #run }),
+            }
+        }
+    }
+    .into()
+}
 
 /// `Action` derive macro - see the trait documentation for details.
 #[proc_macro_derive(Action, attributes(action))]

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::rc::Rc;
 
 use anyhow::Result;
 use gpui::{DevicePixels, GpuSpecs, PlatformAtlas, Scene, Size, WindowBackgroundAppearance};
@@ -73,6 +73,15 @@ pub(crate) enum GraphicsRenderer {
 }
 
 impl GraphicsRenderer {
+    #[cfg(feature = "d3d11")]
+    pub(crate) fn recover(&mut self, session: &GraphicsSession) -> Option<Result<()>> {
+        match self {
+            Self::D3D11(renderer) => Some(session.recover_renderer(renderer)),
+            #[cfg(test)]
+            Self::Unrendered => None,
+        }
+    }
+
     pub(crate) fn mark_drawable(&mut self) {
         match *self {
             #[cfg(feature = "d3d11")]
@@ -118,12 +127,12 @@ impl GraphicsRenderer {
         }
     }
 
-    pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    pub(crate) fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref renderer) => renderer.sprite_atlas(),
             #[cfg(test)]
-            Self::Unrendered => Arc::new(gpui::HeadlessAtlas::default()),
+            Self::Unrendered => Rc::new(gpui::HeadlessAtlas::default()),
         }
     }
 

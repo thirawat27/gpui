@@ -133,6 +133,17 @@ try {
     `);
     const key = (key, meta = false) => evaluate(`sendKey(${JSON.stringify(key)}, ${meta})`);
     const insert = text => call("Input.insertText", { text });
+    const replaceAll = async text => {
+        await key("a", true);
+        // Exercise a browser replacement, not an append before GPUI mirrors Select All.
+        await evaluate(`(async () => {
+            const input = document.querySelector("textarea");
+            while (!input.value || input.selectionStart !== 0 || input.selectionEnd !== input.value.length) {
+                await new Promise(requestAnimationFrame);
+            }
+        })()`);
+        await insert(text);
+    };
     const readText = async () => {
         await key("a", true);
         await evaluate('copiedText = ""');
@@ -148,8 +159,9 @@ try {
     await insert("Hello ©");
     await delay(200);
     assert.equal(await evaluate("canvasCalls.length"), 0, "Bundled glyphs should not use Canvas");
-    await key("a", true);
-    await insert("😀😀😀");
+    await replaceAll("Hello!");
+    assert.equal(await readText(), "Hello!");
+    await replaceAll("😀😀😀");
     await delay(200);
     assert.equal(await rasterCount("😀"), 1, "Repeated emoji should share one atlas image");
     assert.equal(await readText(), "😀😀😀");
@@ -158,8 +170,7 @@ try {
     await delay(200);
     assert.equal(await rasterCount("😀"), 1, "Caret movement should not rerasterize emoji");
 
-    await key("a", true);
-    await insert("🕸🕸🕸");
+    await replaceAll("🕸🕸🕸");
     await delay(200);
     assert.equal(await rasterCount("🕸"), 1, "Repeated text-default emoji should share one atlas image");
     assert.equal(await readText(), "🕸🕸🕸");

@@ -2,18 +2,12 @@
 import Sidebar from "@/components/Sidebar.astro";
 import Eyebrow from "@/components/Eyebrow.astro";
 import Markdown from "@/components/Markdown.astro";
-import { Content as Examples } from "@/markdown/examples.md";
+import { Content as Examples, getHeadings } from "@/markdown/examples.md";
 import DocsLayout from "@/layouts/DocsLayout.astro";
 import Section from "@/components/Section.astro";
 import TextLink from "@/components/TextLink.astro";
 
-const sections = [
-  { href: "#start-here", label: "Start here" },
-  { href: "#layout-and-styling", label: "Layout and styling" },
-  { href: "#desktop-app-patterns", label: "Desktop app patterns" },
-  { href: "#accessibility-and-testing", label: "Accessibility and testing" },
-  { href: "#more-examples", label: "More examples" },
-];
+const sections = getHeadings().filter((heading) => heading.depth === 2);
 ---
 
 <DocsLayout
@@ -34,10 +28,10 @@ const sections = [
       {
         sections.map((section) => (
           <TextLink
-            href={section.href}
+            href={`#${section.slug}`}
             class="opacity-80 transition-opacity hover:opacity-100"
           >
-            {section.label}
+            {section.text}
           </TextLink>
         ))
       }

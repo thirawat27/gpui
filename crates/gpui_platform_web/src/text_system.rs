@@ -309,7 +309,7 @@ impl PlatformTextSystem for WebTextSystem {
         let font_size = px(self.native.font_metrics(font.native_id).units_per_em as f32);
         let metrics = self.measure(font_id, glyph_id, font_size)?;
         Ok(Bounds {
-            origin: point(metrics.left, -metrics.ascent),
+            origin: point(metrics.left, -metrics.descent),
             size: size(
                 metrics.right - metrics.left,
                 metrics.ascent + metrics.descent,

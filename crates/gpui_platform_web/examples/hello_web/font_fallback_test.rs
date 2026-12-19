@@ -1,4 +1,6 @@
-use gpui::{FallbackFontClass, FontRun, MissingGlyph, MissingGlyphSink, font, px};
+use gpui::{
+    FallbackFontClass, FontRun, MissingGlyph, MissingGlyphSink, RenderGlyphParams, font, px,
+};
 use std::{
     borrow::Cow,
     sync::{Arc, Mutex},
@@ -36,11 +38,35 @@ pub fn test_missing_glyph_notifications() -> Result<(), JsValue> {
         font_id,
     }];
     let layout = text_system.layout_line(text, px(24.), &runs);
-    assert!(
-        layout
-            .runs
-            .iter()
-            .any(|run| run.glyphs.iter().any(|glyph| glyph.is_emoji))
+    let (fallback, emoji) = layout
+        .runs
+        .iter()
+        .find_map(|run| {
+            run.glyphs
+                .iter()
+                .find(|glyph| glyph.is_emoji)
+                .map(|glyph| (run.font_id, glyph.id))
+        })
+        .expect("missing Canvas emoji");
+    let ink = text_system
+        .typographic_bounds(fallback, emoji)
+        .map_err(|error| JsValue::from_str(&error.to_string()))?;
+    let raster = text_system
+        .glyph_raster_bounds(&RenderGlyphParams {
+            font_id: fallback,
+            glyph_id: emoji,
+            font_size: px(text_system.font_metrics(fallback).units_per_em as f32),
+            subpixel_variant: Default::default(),
+            scale_factor: 1.,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        })
+        .map_err(|error| JsValue::from_str(&error.to_string()))?;
+    assert_eq!(raster.bottom().0, (-ink.origin.y).ceil() as i32 + 1);
+    assert_eq!(
+        raster.top().0,
+        (-ink.origin.y - ink.size.height).floor() as i32 - 1
     );
     let missing = reports.0.lock().expect("report lock").clone();
     assert_eq!(

@@ -25,8 +25,23 @@ There is no GPUI SHA input or approval pause after planning.
 
 Start a branch from current GPUI `main` with a clean working tree. Set
 `VERSION` and `RELEASE_DATE` to the agreed values (examples below).
-Check that each `#[deprecated]` added since the last release has `since` set
-to `VERSION`. Keep the original `since` values for older deprecations.
+Review both `#[deprecated(...)]` and `#[cfg_attr(..., deprecated(...))]`.
+For new deprecations, set `since` to `VERSION` and keep the deprecated API
+for this release. Don't reset `since` on older deprecations.
+
+Once a deprecation has shipped for one release, remove the compatibility API
+in the next breaking release:
+
+- For an unconditional deprecation, remove the deprecated item, not just
+  the attribute.
+- For a target-specific deprecation, keep the item on supported targets.
+  For example, replace `#[cfg_attr(not(target_os = "macos"), deprecated(...))]`
+  with `#[cfg(target_os = "macos")]`. If the supported implementation is
+  already gated, delete only the deprecated fallback.
+
+Remove any `#[expect(deprecated)]` or `#[allow(deprecated)]` that the change
+makes unnecessary. Check both supported and unsupported targets and add a
+[breaking release note](release_notes/README.md) with migration steps.
 
 ```sh
 VERSION=0.4.0

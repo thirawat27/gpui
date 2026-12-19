@@ -39,7 +39,6 @@ jobs:
     uses: ./.github/workflows/platform.yml
     with:
       linux: false
-      windows: false
       web: true
       ios: true
       freebsd: true

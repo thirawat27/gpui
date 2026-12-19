@@ -17,7 +17,7 @@ elements to draw. GPUI handles layout, drawing, and input dispatch.
 | Platforms | macOS, Windows, Linux, FreeBSD, and web. iOS is experimental. |
 | License   | Apache-2.0                                                    |
 | Version   | Pre-1.0. Releases can include breaking changes.               |
-| Rust      | Latest stable                                                 |
+| Rust      | Latest stable. Multithreaded web builds require nightly.      |
 
 ## Start here {#start-here}
 

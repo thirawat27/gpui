@@ -629,7 +629,12 @@ function channelTolerance(value, fallback) {
 }
 
 const views = [["side", "Original"], ["diff", "Difference"], ["both", "Both"], ["swipe", "Swipe"], ["blink", "Blink"]];
-const orders = [["scene", "Scene order"], ["share", "Differing %"], ["count", "Differing pixels"], ["max", "Max channel difference"]];
+const orders = [
+  ["scene", "Scene order"],
+  ["share", "Highest % changed"],
+  ["count", "Most changed pixels"],
+  ["max", "Largest channel difference"],
+];
 let comparisonData;
 let gallery;
 
@@ -696,7 +701,12 @@ async function imagesView(params) {
         onchange: (event) => update({ tolerance: channelTolerance(event.target.value, tolerance) }),
       })),
       pairs.length > 0 && select("Show", "filter", filter, [["", "All"], ["different", "Only differences"], ["identical", "Only identical"]]),
-      pairs.length > 0 && select("Sort", "sort", sort, orders),
+    ),
+    pairs.length > 0 && h("div", { class: "filters", role: "group", "aria-label": "Sort images" },
+      "Sort",
+      h("span", { class: "segmented" }, orders.map(([key, text]) => h("button", {
+        text, "aria-pressed": String(sort === key), onclick: () => update({ sort: key }),
+      }))),
     ),
     h("div", { class: "filters" },
       select("Scene", "scene", scene, [["", "All"], ...[...scenes.keys()].map((name) => [name, name])]),
@@ -706,7 +716,7 @@ async function imagesView(params) {
       h("a", { href: "#/images", text: "Reset" }),
     ),
   );
-  const browser = imageBrowser({ params, rows, groups, pairs, selected, view, tolerance, kind });
+  const browser = imageBrowser({ params, rows, groups, pairs, selected, view, tolerance, kind, sort });
   const sections = [];
   let previous;
   for (const row of rows) {
@@ -721,7 +731,7 @@ async function imagesView(params) {
   return { content: [heading, controls, ...sections, browser.dialog], browser };
 }
 
-function imageBrowser({ params, rows, groups, pairs, selected, view, tolerance, kind }) {
+function imageBrowser({ params, rows, groups, pairs, selected, view, tolerance, kind, sort }) {
   const dialog = h("dialog", { class: "focus" });
   const observer = new IntersectionObserver((entries) => {
     for (const { target, isIntersecting } of entries) {
@@ -784,10 +794,17 @@ function imageBrowser({ params, rows, groups, pairs, selected, view, tolerance, 
   }
 
   const labelFor = kind === "latest" || kind === "baseline" ? (source) => platformLabel(source.os) : sourceLabel;
-  function variant({ image, stats }) {
+  function variant({ image, stats, score }) {
     const { file, frame, scale, backdrop, width, height } = image;
     const grid = (cards) => h("div", { class: "platforms", style: `--columns:${cards.length}` }, cards);
     const link = (a, b, mode) => imagesHash(params, { file, left: a.id, right: b?.id, mode });
+    const heading = h("div", { class: "variant-label", text: `${frame} · ${scale}x · ${backdrop}` });
+    if (sort !== "scene" && score >= 0) {
+      const [a, b] = pairs[stats.findIndex((stat) => stat[sort] === score)];
+      const metric = sort === "share" ? `${percent(score, 3)} changed`
+        : sort === "count" ? `${plural(score, "pixel")} changed` : `max channel difference ${score}`;
+      heading.append(" · ", h("a", { href: link(a, b, "diff"), text: `${metric} · ${labelFor(a)} ↔ ${labelFor(b)}` }));
+    }
     const originals = (group) => grid(group.map((source, i) => {
       const pair = pairs.find(([a, b]) => source && (a === source || b === source));
       const other = pair?.find((item) => item !== source);
@@ -831,7 +848,7 @@ function imageBrowser({ params, rows, groups, pairs, selected, view, tolerance, 
       return figure;
     };
     return h("div", { class: "variant" },
-      h("div", { class: "variant-label", text: `${frame} · ${scale}x · ${backdrop}` }),
+      heading,
       (view === "side" || view === "both") && groups.map(originals),
       view !== "side" && grid(pairs.map(comparison)),
     );

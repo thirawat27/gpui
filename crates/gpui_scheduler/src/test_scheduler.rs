@@ -1,6 +1,6 @@
 use crate::{
-    BackgroundExecutor, Clock, Instant, LocalExecutor, Priority, RunnableMeta, Scheduler,
-    SessionId, Task, TestClock, Timer,
+    BackgroundExecutor, Clock, Instant, LocalDispatch, LocalExecutor, Priority, RunnableMeta,
+    Scheduler, SessionId, Task, TestClock, ThreadPriority, Timer,
 };
 use async_task::Runnable;
 use backtrace::{Backtrace, BacktraceFrame};
@@ -141,14 +141,8 @@ impl TestScheduler {
 
             let stepped = stepped.unwrap_or(true);
             let awoken = awoken.swap(false, SeqCst);
-            if !stepped && !awoken {
-                let parking_allowed = self.state.lock().allow_parking;
-                // In deterministic mode (parking forbidden), instantly jump to the next timer.
-                // In non-deterministic mode (parking allowed), let real time pass instead.
-                let advanced_to_timer = !parking_allowed && self.advance_clock_to_next_timer();
-                if !advanced_to_timer && !self.park(deadline) {
-                    break;
-                }
+            if !stepped && !awoken && !self.park(deadline) {
+                break;
             }
         }
 
@@ -169,12 +163,14 @@ impl TestScheduler {
                 blocked_sessions: Vec::new(),
                 randomize_order: config.randomize_order,
                 allow_parking: config.allow_parking,
+                blocking: BlockingTasks::default(),
                 timeout_ticks: config.timeout_ticks,
                 next_session_id: SessionId(0),
                 capture_pending_traces: config.capture_pending_traces,
                 pending_traces: BTreeMap::new(),
                 next_trace_id: TraceId(0),
                 is_main_thread: true,
+                num_cpus_override: None,
                 non_determinism_error: None,
                 finished: false,
                 parking_allowed_once: false,
@@ -224,8 +220,33 @@ impl TestScheduler {
         self.state.lock().allow_parking
     }
 
+    /// Runs subsequent `spawn_blocking` closures on the native blocking pool.
+    /// The rest of the scheduler stays single-threaded. While a worker is
+    /// outstanding, the scheduler may park to wait for its result.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn allow_blocking_threads(&self) {
+        self.state.lock().blocking.enabled = true;
+    }
+
+    /// Returns subsequent `spawn_blocking` calls to the test queue.
+    /// Work already submitted to the pool is unaffected.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn forbid_blocking_threads(&self) {
+        self.state.lock().blocking.enabled = false;
+    }
+
     pub fn is_main_thread(&self) -> bool {
-        self.state.lock().is_main_thread
+        self.thread.id() == thread::current().id() && self.state.lock().is_main_thread
+    }
+
+    /// Override the CPU count for every session. Zero restores the default of four.
+    pub fn set_num_cpus(&self, count: usize) {
+        self.state.lock().num_cpus_override = std::num::NonZeroUsize::new(count);
+    }
+
+    /// The configured CPU count, if overridden.
+    pub fn num_cpus_override(&self) -> Option<usize> {
+        self.state.lock().num_cpus_override.map(|count| count.get())
     }
 
     pub fn allocate_session_id(&self) -> SessionId {
@@ -282,7 +303,7 @@ impl TestScheduler {
     /// Check if there are any pending tasks or timers that could run.
     pub fn has_pending_tasks(&self) -> bool {
         let state = self.state.lock();
-        !state.runnables.is_empty() || !state.timers.is_empty()
+        !state.runnables.is_empty() || !state.timers.is_empty() || state.blocking.pending > 0
     }
 
     /// Returns counts of (foreground_tasks, background_tasks) currently queued.
@@ -483,7 +504,14 @@ impl TestScheduler {
     }
 
     fn park(&self, deadline: Option<Instant>) -> bool {
-        if self.state.lock().allow_parking {
+        let parking_allowed = {
+            let mut state = self.state.lock();
+            if mem::take(&mut state.blocking.completed_since_poll) {
+                return true;
+            }
+            state.allow_parking || state.blocking.pending > 0
+        };
+        if parking_allowed {
             let start = Instant::now();
             // Enforce a hard timeout to prevent tests from hanging indefinitely
             let hard_deadline = start + Duration::from_secs(15);
@@ -538,6 +566,8 @@ impl TestScheduler {
                     return true;
                 }
             }
+        } else if self.advance_clock_to_next_timer() {
+            true
         } else if deadline.is_some() {
             false
         } else if cfg!(miri) {
@@ -560,10 +590,10 @@ impl TestScheduler {
 fn assert_correct_thread(expected: &Thread, state: &Arc<Mutex<SchedulerState>>) {
     let current_thread = thread::current();
     let mut state = state.lock();
-    if state.parking_allowed_once {
+    if state.parking_allowed_once || current_thread.id() == expected.id() {
         return;
     }
-    if current_thread.id() == expected.id() {
+    if state.blocking.workers.contains(&current_thread.id()) {
         return;
     }
 
@@ -583,6 +613,14 @@ fn assert_correct_thread(expected: &Thread, state: &Arc<Mutex<SchedulerState>>) 
 }
 
 impl Scheduler for TestScheduler {
+    fn is_main_thread(&self) -> bool {
+        self.is_main_thread()
+    }
+
+    fn num_cpus(&self) -> usize {
+        self.num_cpus_override().unwrap_or(4)
+    }
+
     /// Block until the given future completes, with an optional timeout. If the
     /// future is unable to make progress at any moment before the timeout and
     /// no other tasks or timers remain, we panic unless parking is allowed. If
@@ -600,7 +638,12 @@ impl Scheduler for TestScheduler {
         self.block_until(session_id, future, timeout)
     }
 
-    fn schedule_local(&self, session_id: SessionId, runnable: Runnable<RunnableMeta>) {
+    fn schedule_local(
+        &self,
+        session_id: SessionId,
+        runnable: Runnable<RunnableMeta>,
+        _policy: LocalDispatch,
+    ) {
         assert_correct_thread(&self.thread, &self.state);
         let mut state = self.state.lock();
         let ix = if state.randomize_order {
@@ -653,10 +696,49 @@ impl Scheduler for TestScheduler {
         self.thread.unpark();
     }
 
+    fn schedule_blocking(&self, runnable: Runnable<RunnableMeta>) {
+        #[cfg(not(target_family = "wasm"))]
+        if self.state.lock().blocking.enabled {
+            self.state.lock().blocking.pending += 1;
+            let thread = self.thread.clone();
+            let completion = mem::DropGuard::new(self.state.clone(), move |state| {
+                let mut state = state.lock();
+                state.blocking.workers.remove(&thread::current().id());
+                state.blocking.pending -= 1;
+                state.blocking.completed_since_poll = true;
+                state.unparked = true;
+                drop(state);
+                thread.unpark();
+            });
+            blocking::unblock(move || {
+                completion
+                    .lock()
+                    .blocking
+                    .workers
+                    .insert(thread::current().id());
+                runnable.run();
+            })
+            .detach();
+            return;
+        }
+        self.schedule_background(runnable);
+    }
+
+    fn spawn_dedicated_thread(
+        &self,
+        _name: String,
+        _priority: ThreadPriority,
+        _body: Box<dyn FnOnce() + Send>,
+    ) {
+        panic!("TestScheduler runs dedicated sessions through spawn_dedicated, not OS threads");
+    }
+
     fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        std::thread::spawn(move || {
-            f();
-        });
+        let (runnable, task) = async_task::Builder::new()
+            .metadata(RunnableMeta::new_with_callers_location())
+            .spawn(move |_| async move { f() }, |runnable| drop(runnable));
+        task.detach();
+        self.schedule_local(self.allocate_session_id(), runnable, LocalDispatch::Normal);
     }
 
     #[track_caller]
@@ -768,18 +850,30 @@ struct ScheduledTimer {
     _notify: oneshot::Sender<()>,
 }
 
+#[derive(Default)]
+struct BlockingTasks {
+    #[cfg(not(target_family = "wasm"))]
+    enabled: bool,
+    pending: usize,
+    workers: HashSet<thread::ThreadId>,
+    /// The last worker may finish between polling the test and deciding to park.
+    completed_since_poll: bool,
+}
+
 struct SchedulerState {
     runnables: VecDeque<ScheduledRunnable>,
     timers: Vec<ScheduledTimer>,
     blocked_sessions: Vec<SessionId>,
     randomize_order: bool,
     allow_parking: bool,
+    blocking: BlockingTasks,
     timeout_ticks: RangeInclusive<usize>,
     next_session_id: SessionId,
     capture_pending_traces: bool,
     next_trace_id: TraceId,
     pending_traces: BTreeMap<TraceId, Backtrace>,
     is_main_thread: bool,
+    num_cpus_override: Option<std::num::NonZeroUsize>,
     non_determinism_error: Option<(String, Backtrace)>,
     parking_allowed_once: bool,
     finished: bool,

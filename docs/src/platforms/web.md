@@ -6,7 +6,10 @@ description: Run GPUI examples in a browser and serve a threaded WebAssembly bui
 # Web
 
 GPUI apps run in the browser as WebAssembly. Use a browser with WebGPU or
-WebGL2 support.
+WebGL2 support. On web, `gpui_platform` enables `multithreaded` by default,
+which requires nightly Rust. For a single-threaded build on stable Rust,
+disable default features on `gpui_platform` and use
+`gpui_platform::single_threaded_web()`.
 
 ## Run the gallery {#run-the-gallery}
 
@@ -19,8 +22,9 @@ cd crates/gpui_platform_web/examples/hello_web
 trunk serve
 ```
 
-The gallery is its own Cargo workspace. `script/sync-lockfile` gives it the
-dependency versions pinned in the repository's `Cargo.lock`.
+The gallery is its own Cargo workspace. Its `rust-toolchain.toml` selects
+nightly Rust, the WebAssembly target, and `rust-src`. `script/sync-lockfile`
+gives it the dependency versions pinned in the repository's `Cargo.lock`.
 
 Open the [local gallery](http://localhost:8080/) and choose **Hello world**.
 Trunk rebuilds the example and reloads the page when you edit its source.

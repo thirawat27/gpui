@@ -40,6 +40,8 @@ jobs:
     # native.yml builds every example but doesn't run example tests. The
     # Testing chapter quotes these tests, so make sure they still pass.
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
@@ -51,6 +53,13 @@ jobs:
         run: |
           git diff --name-only --no-renames -z HEAD^1 HEAD |
             .github/scripts/ci-changes.sh | grep '^testing_guide=' >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/ci-setup
+        if: steps.classify.outputs.testing_guide != 'false'
+        with:
+          r2-account-id: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCOUNT_ID || '' }}
+          r2-access-key-id: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCESS_KEY_ID || '' }}
+          r2-secret-access-key: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_SECRET_ACCESS_KEY || '' }}
+          bucket: ${{ vars.ENABLE_R2_SCCACHE == 'true' && vars.SCCACHE_BUCKET || '' }}
       - uses: ./.github/actions/linux-deps
         if: steps.classify.outputs.testing_guide != 'false'
       - name: Run the testing guide example

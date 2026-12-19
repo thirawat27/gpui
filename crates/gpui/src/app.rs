@@ -18,14 +18,15 @@ use anyhow::{Context as _, Result, anyhow};
 use derive_more::{Deref, DerefMut};
 use futures::{Future, FutureExt, channel::oneshot, future::LocalBoxFuture};
 use itertools::Itertools;
+#[cfg(any(test, gpui_leak_detection))]
 use parking_lot::RwLock;
 use slotmap::SlotMap;
 
 pub use async_context::*;
 #[cfg(feature = "bench-support")]
 pub use bench_context::{
-    BenchAppContext, BenchMeasurement, BenchReport, BenchWindowContext, CountingAllocator,
-    MetricReport, bench_platform,
+    BenchAppContext, BenchMeasurement, BenchPlatform, BenchReport, BenchWindowContext,
+    CountingAllocator, MetricReport, bench_platform,
 };
 pub use context::*;
 use drag::DragState;
@@ -52,25 +53,27 @@ use crate::asset_cache::CachedLoad;
 use crate::inspector::InspectorElementRegistry;
 use crate::subscription::{SingleSubscriberSet, SubscriberSet};
 use crate::{
-    Action, ActionBuildError, ActivationPolicy, ActivityGuard, AnyView, AnyWindowHandle,
-    AppContext, AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem,
+    Action, ActionBuildError, ActivityGuard, AnyView, AnyWindowHandle, AppContext,
+    AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem,
     ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent, DisplayId, EventEmitter,
-    FocusHandle, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke, LayoutId,
-    Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform, PlatformDisplay,
+    FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke,
+    LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform, PlatformDisplay,
     PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority, PromptButton,
     PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle, Reservation,
     SharedString, Subscription, SvgRenderer, SystemNotification, SystemNotificationResponse, Task,
-    TextRenderingMode, TextSystem, ThermalState, Window, WindowAppearance, WindowButtonLayout,
-    WindowHandle, WindowId, WindowingRequest,
+    TextRenderingMode, TextSystem, ThermalState, WeakFocusHandle, Window, WindowAppearance,
+    WindowButtonLayout, WindowHandle, WindowId, WindowingRequest,
     action::ActionRegistry,
     arena::{Arena, ArenaBox},
     colors::{Colors, GlobalColors},
     file_system::{FileSystem, LocalFileSystem},
+    focus::FocusRegistry,
     hash,
     platform::init_app_menus,
-    window::{FocusMap, PromptBuilder, WindowInvalidator},
+    window::{PromptBuilder, WindowInvalidator},
 };
 
+mod actions;
 mod async_context;
 #[cfg(feature = "bench-support")]
 mod bench_context;
@@ -325,7 +328,7 @@ impl Application {
     ///
     /// Defaults to windowed. On Linux, the default environment is the process's own, and the app
     /// starts headless if that names no allowed display server. On macOS, headless means the app
-    /// starts without a Dock icon or menu bar ([`ActivationPolicy::Accessory`]). Has no effect on
+    /// starts without a Dock icon or menu bar ([`crate::ActivationPolicy::Accessory`]). Has no effect on
     /// other platforms.
     pub fn with_windowing(self, request: WindowingRequest) -> Self {
         self.0.borrow().platform.set_initial_windowing(request);
@@ -422,7 +425,7 @@ impl Application {
         self.0.borrow().text_system.clone()
     }
 
-    /// Returns the file URL of the executable with the specified name in the application bundle
+    /// Resolves a bundled helper by name. See [`App::path_for_auxiliary_executable`].
     pub fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
         self.0.borrow().path_for_auxiliary_executable(name)
     }
@@ -569,16 +572,29 @@ pub enum QuitMode {
 pub enum CursorHideMode {
     /// Never hide the cursor automatically.
     Never,
-    /// Hide on character-producing key presses (typing).
+    /// Hide on character-producing key presses and text input, including IME composition.
     OnTyping,
-    /// Hide on character-producing key presses, *and* when a key binding
+    /// Hide as for [`Self::OnTyping`], *and* when a key binding
     /// resolves to an action that consumes the keystroke.
     #[default]
     OnTypingAndAction,
 }
 
+impl CursorHideMode {
+    pub(crate) fn hides_on_typing(self) -> bool {
+        match self {
+            Self::Never => false,
+            Self::OnTyping | Self::OnTypingAndAction => true,
+        }
+    }
+}
+
 #[doc(hidden)]
 #[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    deprecated(since = "0.4.0", note = "use native window tabs only on macOS instead")
+)]
 pub struct SystemWindowTab {
     pub id: WindowId,
     pub title: SharedString,
@@ -586,6 +602,7 @@ pub struct SystemWindowTab {
     pub last_active_at: Instant,
 }
 
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 impl SystemWindowTab {
     /// Create a new instance of the window tab.
     pub fn new(title: SharedString, handle: AnyWindowHandle) -> Self {
@@ -599,14 +616,21 @@ impl SystemWindowTab {
 }
 
 /// A controller for managing window tabs.
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 #[derive(Default)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    deprecated(since = "0.4.0", note = "use native window tabs only on macOS instead")
+)]
 pub struct SystemWindowTabController {
     visible: Option<bool>,
     tab_groups: FxHashMap<usize, Vec<SystemWindowTab>>,
 }
 
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 impl Global for SystemWindowTabController {}
 
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
 impl SystemWindowTabController {
     /// Create a new instance of the window tab controller.
     pub fn new() -> Self {
@@ -991,19 +1015,18 @@ pub struct App {
     new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
     pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
     window_handles: FxHashMap<WindowId, AnyWindowHandle>,
-    pub(crate) focus_handles: Arc<RwLock<FocusMap>>,
+    focus_handles: FocusRegistry,
     pub(crate) keymap: Rc<RefCell<Keymap>>,
     menus: RefCell<Option<Vec<Menu>>>,
     keyboard_layout: Box<dyn PlatformKeyboardLayout>,
     keyboard_mapper: Rc<dyn PlatformKeyboardMapper>,
-    pub(crate) global_action_listeners:
-        TypeIdHashMap<Vec<Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Self)>>>,
+    global_action_listeners: TypeIdHashMap<Vec<Box<dyn Fn(&dyn Any, DispatchPhase, &mut Self)>>>,
     pending_effects: VecDeque<Effect>,
 
     observers: SubscriberSet<EntityId, Handler>,
     event_listeners: SubscriberSet<EntityId, (TypeId, Listener)>,
-    pub(crate) keystroke_observers: SingleSubscriberSet<KeystrokeObserver>,
-    pub(crate) keystroke_interceptors: SingleSubscriberSet<KeystrokeObserver>,
+    keystroke_observers: SingleSubscriberSet<KeystrokeObserver>,
+    keystroke_interceptors: SingleSubscriberSet<KeystrokeObserver>,
     keyboard_layout_observers: SingleSubscriberSet<Handler>,
     text_scale_factor_observers: SingleSubscriberSet<Handler>,
     missing_glyph_callback: Rc<MissingGlyphCallbackSlot>,
@@ -1053,7 +1076,7 @@ pub struct App {
     restart_path: Option<PathBuf>,
     restart_arguments: Vec<OsString>,
     pub(crate) layout_id_buffer: Vec<LayoutId>, // We recycle this memory across layout requests.
-    pub(crate) propagate_event: bool,
+    propagate_event: bool,
     pub(crate) prompt_builder: Option<PromptBuilder>,
     window_invalidators_by_entity: FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
     tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
@@ -1148,7 +1171,7 @@ impl App {
                 windows: SlotMap::with_key(),
                 window_update_stack: Vec::new(),
                 window_handles: FxHashMap::default(),
-                focus_handles: Arc::new(RwLock::new(FocusMap::default())),
+                focus_handles: FocusRegistry::default(),
                 keymap: Rc::new(RefCell::new(Keymap::default())),
                 menus: RefCell::new(None),
                 keyboard_layout,
@@ -1207,6 +1230,7 @@ impl App {
         });
 
         init_app_menus(platform.as_ref(), &app.borrow());
+        #[cfg_attr(not(target_os = "macos"), expect(deprecated))]
         SystemWindowTabController::init(&mut app.borrow_mut());
         #[cfg(feature = "profiler")]
         crate::profiler::journal::observe_power(&app.borrow());
@@ -1476,7 +1500,7 @@ impl App {
     ///
     /// On Linux, headless means no display server: windows opened afterwards lay out and handle
     /// input but draw nothing. Windowed, the platform connects to the display server the
-    /// environment names. On macOS, the modes set the [`ActivationPolicy`]: headless is
+    /// environment names. On macOS, the modes set the [`crate::ActivationPolicy`]: headless is
     /// `Accessory` (no Dock icon or menu bar) and windowed is `Regular`. Switching to windowed
     /// doesn't activate the app: call [`App::activate`] for that.
     ///
@@ -1552,10 +1576,10 @@ impl App {
     /// Returns whether a window's last frame read this entity without drawing it as a view.
     /// Notifying such an entity doesn't redraw the views that read it.
     ///
-    /// A window that is being updated counts as such a read. `false` covers only the views
-    /// on the path from the entity's view node to the window root. A frame keeps one view
-    /// node per entity, so notifying doesn't redraw other cached views that read the entity
-    /// or draw it a second time.
+    /// A window being updated counts as a read without a view. A `false` result doesn't
+    /// guarantee that notifying this entity redraws every cached view that read it.
+    /// Notification marks every occurrence of the entity as a view and all its ancestors
+    /// dirty, but not unrelated cached views that only read the entity.
     pub fn is_read_without_view(&self, entity_id: EntityId) -> bool {
         self.tracked_entities
             .iter()
@@ -1597,10 +1621,17 @@ impl App {
     where
         W: 'static,
     {
-        self.observe_internal(entity, move |e, cx| {
-            on_notify(e, cx);
-            true
-        })
+        let observed = entity.downgrade();
+        self.new_observer(
+            entity.entity_id(),
+            Box::new(move |cx| {
+                let Some(entity) = observed.upgrade() else {
+                    return false;
+                };
+                on_notify(entity, cx);
+                true
+            }),
+        )
     }
 
     pub(crate) fn detect_accessed_entities<R>(
@@ -1656,28 +1687,6 @@ impl App {
         subscription
     }
 
-    pub(crate) fn observe_internal<W>(
-        &mut self,
-        entity: &Entity<W>,
-        mut on_notify: impl FnMut(Entity<W>, &mut App) -> bool + 'static,
-    ) -> Subscription
-    where
-        W: 'static,
-    {
-        let entity_id = entity.entity_id();
-        let handle = entity.downgrade();
-        self.new_observer(
-            entity_id,
-            Box::new(move |cx| {
-                if let Some(entity) = handle.upgrade() {
-                    on_notify(entity, cx)
-                } else {
-                    false
-                }
-            }),
-        )
-    }
-
     /// Arrange for the given callback to be invoked whenever the given entity emits an event of a given type.
     /// The callback is provided a handle to the emitting entity and a reference to the emitted event.
     pub fn subscribe<T, Event>(
@@ -1689,10 +1698,21 @@ impl App {
         T: 'static + EventEmitter<Event>,
         Event: 'static,
     {
-        self.subscribe_internal(entity, move |entity, event, cx| {
-            on_event(entity, event, cx);
-            true
-        })
+        let emitter = entity.downgrade();
+        self.new_subscription(
+            entity.entity_id(),
+            (
+                TypeId::of::<Event>(),
+                Box::new(move |event, cx| {
+                    let event = event.downcast_ref().expect("invalid event type");
+                    let Some(entity) = emitter.upgrade() else {
+                        return false;
+                    };
+                    on_event(entity, event, cx);
+                    true
+                }),
+            ),
+        )
     }
 
     pub(crate) fn new_subscription(
@@ -1703,32 +1723,6 @@ impl App {
         let (subscription, activate) = self.event_listeners.insert_pending(key, value);
         self.defer(move |_| activate());
         subscription
-    }
-    pub(crate) fn subscribe_internal<T, Evt>(
-        &mut self,
-        entity: &Entity<T>,
-        mut on_event: impl FnMut(Entity<T>, &Evt, &mut App) -> bool + 'static,
-    ) -> Subscription
-    where
-        T: 'static + EventEmitter<Evt>,
-        Evt: 'static,
-    {
-        let entity_id = entity.entity_id();
-        let handle = entity.downgrade();
-        self.new_subscription(
-            entity_id,
-            (
-                TypeId::of::<Evt>(),
-                Box::new(move |event, cx| {
-                    let event: &Evt = event.downcast_ref().expect("invalid event type");
-                    if let Some(entity) = handle.upgrade() {
-                        on_event(entity, event, cx)
-                    } else {
-                        false
-                    }
-                }),
-            ),
-        )
     }
 
     /// Returns handles to all open windows in the application.
@@ -1855,16 +1849,19 @@ impl App {
     }
 
     /// Hide the application at the platform level.
+    #[cfg(target_os = "macos")]
     pub fn hide(&self) {
         self.platform.hide();
     }
 
     /// Hide other applications at the platform level.
+    #[cfg(target_os = "macos")]
     pub fn hide_other_apps(&self) {
         self.platform.hide_other_apps();
     }
 
     /// Unhide other applications at the platform level.
+    #[cfg(target_os = "macos")]
     pub fn unhide_other_apps(&self) {
         self.platform.unhide_other_apps();
     }
@@ -1956,6 +1953,14 @@ impl App {
         self.platform.thermal_state()
     }
 
+    /// Prevents App Nap-style throttling while the returned guard is held.
+    ///
+    /// This does not prevent idle sleep. For background work, move the guard
+    /// into the task so it stays alive until the task finishes.
+    pub fn prevent_app_nap(&self, reason: &str) -> ActivityGuard {
+        self.platform.prevent_app_nap(reason)
+    }
+
     /// Prevents idle sleep while the returned guard is held.
     pub fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         self.platform.prevent_idle_sleep(reason)
@@ -2045,7 +2050,7 @@ impl App {
         }))
     }
 
-    /// Observes mobile application lifecycle changes. Desktop platforms do not
+    /// Observes OS-managed application lifecycle changes. Desktop platforms do not
     /// emit these events. On iOS these currently describe the single connected
     /// scene, not individual windows.
     ///
@@ -2063,7 +2068,7 @@ impl App {
             }))
     }
 
-    /// Observes mobile memory-pressure warnings so applications can release
+    /// Observes system memory-pressure warnings so applications can release
     /// expendable caches. Dropping the subscription removes the observer.
     pub fn on_memory_warning(&self, mut callback: impl FnMut(&mut App) + 'static) -> Subscription {
         self.memory_warning_observers.insert(Box::new(move |cx| {
@@ -2081,8 +2086,7 @@ impl App {
     /// the OS-wide setting. Pass `None` to clear the override and follow the system again.
     /// The current value is reported by [`App::window_appearance`].
     ///
-    /// On macOS this sets the underlying `NSApplication.appearance`, which controls the
-    /// native window chrome (the window border and titlebar) of every window. Use this
+    /// On macOS and Windows this updates the native window chrome of every window. Use this
     /// when the app uses a dark theme while the system is in light mode (or vice versa)
     /// so the window edges render to match the theme. While an appearance is forced,
     /// windows stop tracking system light/dark changes; pass `None` to resume following
@@ -2175,41 +2179,46 @@ impl App {
     }
 
     /// Writes credentials to the platform keychain.
+    ///
+    /// Choose a stable, application-specific key such as `com.example.myapp:github.com`.
+    /// GPUI does not add an application namespace. The key can be visible in the
+    /// system credential manager, so do not include secrets in it.
     pub fn write_credentials(
         &self,
-        url: &str,
+        key: &str,
         username: &str,
         password: &[u8],
     ) -> Task<Result<()>> {
-        self.platform.write_credentials(url, username, password)
+        self.platform.write_credentials(key, username, password)
     }
 
-    /// Atomically writes credentials unless an item with this URL and username exists.
+    /// Atomically writes credentials unless an item with this key and username exists.
+    /// Choose the key as for [`Self::write_credentials`].
     ///
     /// Returns `true` if written, or `false` if the existing item was left unchanged.
     ///
     /// # Errors
     ///
-    /// Returns an error if Keychain access fails or the platform lacks support.
-    #[cfg(target_os = "macos")]
+    /// Returns an error if the credential store fails or the platform does not
+    /// support atomic creation. Currently supported on macOS and iOS.
     pub fn write_credentials_if_not_exists(
         &self,
-        url: &str,
+        key: &str,
         username: &str,
         password: &[u8],
     ) -> Task<Result<bool>> {
         self.platform
-            .write_credentials_if_not_exists(url, username, password)
+            .write_credentials_if_not_exists(key, username, password)
     }
 
-    /// Reads credentials from the platform keychain.
-    pub fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
-        self.platform.read_credentials(url)
+    /// Reads credentials using the key supplied to [`Self::write_credentials`].
+    pub fn read_credentials(&self, key: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+        self.platform.read_credentials(key)
     }
 
-    /// Deletes credentials from the platform keychain.
-    pub fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
-        self.platform.delete_credentials(url)
+    /// Deletes credentials using the key supplied to [`Self::write_credentials`].
+    pub fn delete_credentials(&self, key: &str) -> Task<Result<()>> {
+        self.platform.delete_credentials(key)
     }
 
     /// Directs the platform's default browser to open the given URL.
@@ -2217,7 +2226,7 @@ impl App {
         self.platform.open_url(url);
     }
 
-    /// Registers the given URL scheme (e.g. `zed` for `zed://` urls) to be
+    /// Registers the given URL scheme (e.g. `myapp` for `myapp://` URLs) to be
     /// opened by the current app.
     ///
     /// On some platforms (e.g. macOS) you may be able to register URL schemes
@@ -2293,7 +2302,10 @@ impl App {
         self.platform.platform_info()
     }
 
-    /// Returns the file URL of the executable with the specified name in the application bundle
+    /// Resolves a helper executable by filename in the application bundle.
+    ///
+    /// On Windows, Linux and FreeBSD this returns a path beside the running
+    /// executable without checking for existence. Windows adds `.exe` if omitted.
     pub fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
         self.platform.path_for_auxiliary_executable(name)
     }
@@ -2399,10 +2411,11 @@ impl App {
     /// Only has an effect on macOS, where [`Self::request_windowing`] normally sets it. Use this
     /// for an accessory app that shows windows, such as a menu bar utility. It overrides the
     /// policy until the next [`Self::request_windowing`], and the app counts as headless while
-    /// `Accessory`. After switching to [`ActivationPolicy::Regular`], activate the app yourself
+    /// `Accessory`. After switching to [`crate::ActivationPolicy::Regular`], activate the app yourself
     /// with [`Self::activate`]; otherwise its menu bar may not appear until the app is
     /// reactivated.
-    pub fn set_activation_policy(&mut self, policy: ActivationPolicy) {
+    #[cfg(target_os = "macos")]
+    pub fn set_activation_policy(&mut self, policy: crate::ActivationPolicy) {
         self.platform.set_activation_policy(policy);
     }
 
@@ -2529,12 +2542,7 @@ impl App {
 
     /// Repeatedly called during `flush_effects` to handle a focused handle being dropped.
     fn release_dropped_focus_handles(&mut self) {
-        let focus_handles = self.focus_handles.clone();
-        let mut focus_handles = focus_handles.write();
-        let FocusMap {
-            handles,
-            dropped_handles,
-        } = &mut *focus_handles;
+        let dropped_handles = self.focus_handles.reclaim_dropped();
         if dropped_handles.is_empty() {
             return;
         }
@@ -2544,15 +2552,11 @@ impl App {
             .values()
             .filter_map(|window| {
                 let window = window.as_ref()?;
-                dropped_handles
-                    .contains(&window.focus?)
+                window
+                    .has_focus_in(&dropped_handles)
                     .then_some(window.handle)
             })
             .collect::<SmallVec<[_; 1]>>();
-        for handle_id in dropped_handles.drain(..) {
-            handles.remove(handle_id);
-        }
-        drop(focus_handles);
 
         for window_handle in windows {
             window_handle
@@ -2754,7 +2758,7 @@ impl App {
         let mut cx = self.prepare_spawn();
 
         self.foreground_executor
-            .spawn(async move { f(&mut cx).await }.boxed_local())
+            .spawn_boxed(async move { f(&mut cx).await }.boxed_local())
     }
 
     /// Spawns the future returned by the given function on the main thread with
@@ -3045,23 +3049,51 @@ impl App {
         self.keymap.clone()
     }
 
-    /// Register a global handler for actions invoked via the keyboard. These handlers are run at
-    /// the end of the bubble phase for actions, and so will only be invoked if there are no other
-    /// handlers or if they called `cx.propagate()`.
-    pub fn on_action<A: Action>(
+    pub(crate) fn dispatch_keystroke_observers(
         &mut self,
-        listener: impl Fn(&A, &mut Self) + 'static,
-    ) -> &mut Self {
-        self.global_action_listeners
-            .entry(TypeId::of::<A>())
-            .or_default()
-            .push(Rc::new(move |action, phase, cx| {
-                if phase == DispatchPhase::Bubble {
-                    let action = action.downcast_ref().unwrap();
-                    listener(action, cx)
-                }
-            }));
-        self
+        keystroke: &Keystroke,
+        input_preference: InputPreference,
+        action: Option<&dyn Action>,
+        context_stack: Vec<KeyContext>,
+        window: &mut Window,
+    ) {
+        self.keystroke_observers.clone().retain(|callback| {
+            callback(
+                &KeystrokeEvent {
+                    keystroke: keystroke.clone(),
+                    input_preference,
+                    action: action.map(|action| action.boxed_clone()),
+                    context_stack: context_stack.clone(),
+                },
+                window,
+                self,
+            )
+        });
+    }
+
+    pub(crate) fn dispatch_keystroke_interceptors(
+        &mut self,
+        keystroke: &Keystroke,
+        input_preference: InputPreference,
+        context_stack: Vec<KeyContext>,
+        window: &mut Window,
+    ) {
+        self.keystroke_interceptors.clone().retain(|callback| {
+            callback(
+                &KeystrokeEvent {
+                    keystroke: keystroke.clone(),
+                    input_preference,
+                    action: None,
+                    context_stack: context_stack.clone(),
+                },
+                window,
+                self,
+            )
+        });
+    }
+
+    pub(crate) fn is_propagating(&self) -> bool {
+        self.propagate_event
     }
 
     /// Event handlers propagate events by default. Call this method to stop dispatching to
@@ -3183,20 +3215,6 @@ impl App {
         }
     }
 
-    /// Checks if the given action is bound in the current context, as defined by the app's current focus,
-    /// the bindings in the element tree, and any global action listeners.
-    pub fn is_action_available(&mut self, action: &dyn Action) -> bool {
-        if let Some(window) = self.active_window()
-            && let Ok(window_action_available) =
-                window.update(self, |_, window, cx| window.is_action_available(action, cx))
-        {
-            return window_action_available;
-        }
-
-        self.global_action_listeners
-            .contains_key(&action.as_any().type_id())
-    }
-
     /// Sets the menu bar for this application. This will replace any existing menu bar.
     pub fn set_menus(&self, menus: impl IntoIterator<Item = Menu>) {
         let menus: Vec<Menu> = menus.into_iter().collect();
@@ -3215,87 +3233,26 @@ impl App {
     }
 
     /// Performs the action associated with the given dock menu item, only used on Windows for now.
+    #[cfg(target_os = "windows")]
     pub fn perform_dock_menu_action(&self, action: usize) {
         self.platform.perform_dock_menu_action(action);
     }
 
-    /// Adds given path to the bottom of the list of recent paths for the application.
-    /// The list is usually shown on the application icon's context menu in the dock,
-    /// and allows to open the recent files via that context menu.
-    /// If the path is already in the list, it will be moved to the bottom of the list.
+    /// Adds a path to the application's recent documents where supported.
+    /// The operating system controls how the list is ordered and displayed.
     pub fn add_recent_document(&self, path: &Path) {
         self.platform.add_recent_document(path);
     }
 
     /// Updates the jump list with the updated list of recent paths for the application, only used on Windows for now.
     /// Note that this also sets the dock menu on Windows.
+    #[cfg(target_os = "windows")]
     pub fn update_jump_list(
         &self,
         menus: Vec<MenuItem>,
         entries: Vec<SmallVec<[PathBuf; 2]>>,
     ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
         self.platform.update_jump_list(menus, entries)
-    }
-
-    /// Dispatch an action to the currently active window or global action handler
-    /// See [`crate::Action`] for more information on how actions work
-    pub fn dispatch_action(&mut self, action: &dyn Action) {
-        if let Some(active_window) = self.active_window() {
-            active_window
-                .update(self, |_, window, cx| {
-                    window.dispatch_action(action.boxed_clone(), cx)
-                })
-                .log_err();
-        } else {
-            self.dispatch_global_action(action);
-        }
-    }
-
-    fn dispatch_global_action(&mut self, action: &dyn Action) {
-        self.propagate_event = true;
-
-        if let Some(mut global_listeners) = self
-            .global_action_listeners
-            .remove(&action.as_any().type_id())
-        {
-            for listener in &global_listeners {
-                listener(action.as_any(), DispatchPhase::Capture, self);
-                if !self.propagate_event {
-                    break;
-                }
-            }
-
-            global_listeners.extend(
-                self.global_action_listeners
-                    .remove(&action.as_any().type_id())
-                    .unwrap_or_default(),
-            );
-
-            self.global_action_listeners
-                .insert(action.as_any().type_id(), global_listeners);
-        }
-
-        if self.propagate_event
-            && let Some(mut global_listeners) = self
-                .global_action_listeners
-                .remove(&action.as_any().type_id())
-        {
-            for listener in global_listeners.iter().rev() {
-                listener(action.as_any(), DispatchPhase::Bubble, self);
-                if !self.propagate_event {
-                    break;
-                }
-            }
-
-            global_listeners.extend(
-                self.global_action_listeners
-                    .remove(&action.as_any().type_id())
-                    .unwrap_or_default(),
-            );
-
-            self.global_action_listeners
-                .insert(action.as_any().type_id(), global_listeners);
-        }
     }
 
     /// Set the prompt renderer for GPUI. This will replace the default or platform specific
@@ -3376,7 +3333,15 @@ impl App {
     /// for elements rendered within this window.
     #[track_caller]
     pub fn focus_handle(&self) -> FocusHandle {
-        FocusHandle::new(&self.focus_handles)
+        self.focus_handles.allocate()
+    }
+
+    pub(crate) fn focus_handle_for_id(&self, id: FocusId) -> Option<FocusHandle> {
+        self.focus_handles.get(id)
+    }
+
+    pub(crate) fn weak_focus_handle(&self, id: FocusId) -> WeakFocusHandle {
+        self.focus_handles.weak(id)
     }
 
     /// Tell GPUI that an entity has changed and observers of it should be notified.
@@ -3890,10 +3855,12 @@ mod test {
 
     use crate::{
         AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph, Render,
-        SystemWindowTab, SystemWindowTabController, TestAppContext, Window, WindowId,
-        WindowOptions,
+        TestAppContext, Window, WindowOptions,
     };
+    #[cfg(target_os = "macos")]
+    use crate::{SystemWindowTab, SystemWindowTabController, WindowId};
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn test_sync_tab_group_follows_platform_grouping(cx: &mut TestAppContext) {
         let first_window = cx.add_window(|_, _| Empty);
@@ -3942,6 +3909,7 @@ mod test {
         });
     }
 
+    #[cfg(target_os = "macos")]
     fn tab_ids(controller: &SystemWindowTabController, id: WindowId) -> Vec<WindowId> {
         controller
             .tabs(id)
@@ -3951,6 +3919,7 @@ mod test {
             .collect()
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn test_sync_tab_group_keeps_dragged_order(cx: &mut TestAppContext) {
         let first_window = cx.add_window(|_, _| Empty);
@@ -4000,6 +3969,7 @@ mod test {
         });
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn test_add_tab_after_sync_keeps_existing_groups(cx: &mut TestAppContext) {
         let windows: Vec<_> = (0..4).map(|_| cx.add_window(|_, _| Empty)).collect();
@@ -4211,6 +4181,39 @@ mod test {
         assert_eq!(second_observed.borrow().len(), 2);
     }
 
+    #[gpui::test]
+    async fn callbacks_and_tasks_do_not_retain_their_owner(cx: &mut TestAppContext) {
+        struct Source;
+        impl crate::EventEmitter<u32> for Source {}
+
+        let source = cx.new(|_| Source);
+        let owner = cx.new(|_| 0u32);
+        let (observation, subscription, task) = owner.update(cx, |_, cx| {
+            let observation = cx.observe(&source, |count, _, _| *count += 1);
+            let subscription = cx.subscribe(&source, |count, _, event, _| *count += *event);
+            let listener = cx.listener(|_, _: &(), _, _| {});
+            let task = cx.spawn(async move |owner, _| {
+                assert!(owner.upgrade().is_none());
+                drop(listener);
+            });
+            (observation, subscription, task)
+        });
+
+        source.update(cx, |_, cx| {
+            cx.notify();
+            cx.emit(10u32);
+        });
+        assert_eq!(owner.read_with(cx, |count, _| *count), 11);
+
+        drop(owner);
+        task.await;
+        source.update(cx, |_, cx| {
+            cx.notify();
+            cx.emit(10u32);
+        });
+        drop((observation, subscription));
+    }
+
     #[test]
     fn test_gpui_borrow() {
         let cx = TestAppContext::single();
@@ -4245,11 +4248,11 @@ mod test {
     #[gpui::test]
     async fn test_restart_preserves_path_and_arguments(cx: &mut TestAppContext) {
         #[cfg(unix)]
-        let user_data_dir = OsString::from_vec(b"/tmp/zed data/\xff".to_vec());
+        let user_data_dir = OsString::from_vec(b"/tmp/app data/\xff".to_vec());
         #[cfg(not(unix))]
-        let user_data_dir = OsString::from("C:\\zed data");
+        let user_data_dir = OsString::from("C:\\app data");
         let arguments = vec![OsString::from("--user-data-dir"), user_data_dir];
-        let restart_path = PathBuf::from("updated-zed");
+        let restart_path = PathBuf::from("updated-app");
         let _application =
             super::Application(cx.app.clone()).with_restart_arguments(arguments.clone());
         let restart = cx.expect_restart();
@@ -4268,7 +4271,7 @@ mod test {
     async fn test_restart_arguments_can_be_set_after_launch(cx: &mut TestAppContext) {
         let _application = super::Application(cx.app.clone())
             .with_restart_arguments(vec![OsString::from("--launch-argument")]);
-        let arguments = vec![OsString::from("zed://open-after-restart")];
+        let arguments = vec![OsString::from("myapp://open-after-restart")];
         let restart = cx.expect_restart();
 
         cx.update(|cx| {

@@ -75,7 +75,9 @@ After each run on main, the Visual workflow publishes a site to GitHub Pages, at
   differences, both, swipe or blink. Click an image to inspect a pair, step through the
   filtered results with the arrows and press Escape to return to the same scroll position.
 
-The browser filters and sorts each image by its worst selected pair. Only identical means
+Use **Highest % changed** to see the largest differences first, relative to image size.
+You can also rank by changed pixel count or maximum channel difference. Click the score
+beside an image to inspect the difference for its worst selected pair. Only identical means
 all selected pairs match at the chosen tolerance. Missing images and size mismatches count
 as differences. The URL includes the query and focused image. The site build writes a
 histogram of maximum channel differences per pair to `data/comparisons.json`, so changing

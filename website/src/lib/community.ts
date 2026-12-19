@@ -4,7 +4,7 @@ export const communityChannels = {
   },
   discussions: {
     title: "GitHub Discussions",
-    href: "https://github.com/zed-industries/zed/discussions",
+    href: "https://github.com/zed-industries/gpui/discussions",
   },
   issues: {
     href: "https://github.com/zed-industries/gpui/issues",

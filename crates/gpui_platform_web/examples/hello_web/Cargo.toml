@@ -46,6 +46,10 @@ path = "dynamic_fonts.rs"
 name = "http-client-test"
 path = "http_client_test.rs"
 
+[[bin]]
+name = "waker-lifecycle-test"
+path = "waker_lifecycle_test.rs"
+
 [dependencies]
 anyhow = "1"
 futures = "0.3"

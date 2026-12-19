@@ -6,6 +6,9 @@ publish.workspace = true
 license = "Apache-2.0"
 description = "The iOS platform backend for GPUI"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "ios", "uikit"]
+categories = ["gui"]
 readme = "README.md"
 
 [lints]

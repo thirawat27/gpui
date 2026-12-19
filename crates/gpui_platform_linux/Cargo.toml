@@ -4,8 +4,11 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license = "Apache-2.0"
-description = "The Linux platform backend for GPUI, supporting Wayland and X11"
+description = "Wayland and X11 support for GPUI on Linux and FreeBSD"
 repository.workspace = true
+homepage.workspace = true
+keywords = ["gpui", "linux", "freebsd", "wayland", "x11"]
+categories = ["gui", "os::linux-apis", "os::freebsd-apis"]
 readme = "README.md"
 
 [lints]
@@ -38,6 +41,7 @@ wayland = [
     "uuid/v5",
 ]
 x11 = [
+    "gpui/x11",
     "dep:accesskit_unix",
     "gpui_renderer_wgpu",
     "ashpd",
@@ -111,6 +115,7 @@ x11rb = { version = "0.13.1", features = [
     "allow-unsafe-code",
     "xkb",
     "randr",
+    "shape",
     "xinput",
     "cursor",
     "resource_manager",

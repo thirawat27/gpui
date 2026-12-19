@@ -14,8 +14,7 @@ native_windows=false   # tests and Clippy on Windows
 miri=false      # Miri on the scheduler
 deps=false      # cargo-shear, license checks and dependency review
 scripts=false   # script and workflow linters (ShellCheck, actionlint, zizmor)
-linux=false     # platform smokes and backend checks, one per backend
-windows=false
+linux=false     # window tests and isolated backend checks
 web=false
 guide_host=
 testing_guide=false
@@ -38,7 +37,7 @@ natives() {
 }
 
 platforms() {
-    linux=true windows=true web=true
+    linux=true web=true
 }
 
 classify() {
@@ -67,9 +66,9 @@ classify() {
         crates/*/Cargo.toml | crates/*/build.rs) natives; platforms ;;
 
         # These backends are gated at the crate root, so their source only
-        # reaches the hosts and smokes that compile it.
+        # reaches the hosts and integration tests that compile it.
         crates/gpui_platform_linux/*) native_linux=true linux=true ;;
-        crates/gpui_platform_windows/* | crates/gpui_renderer_d3d11/*) native_windows=true windows=true backend=windows ;;
+        crates/gpui_platform_windows/* | crates/gpui_renderer_d3d11/*) native_windows=true backend=windows ;;
         crates/gpui_platform_macos/* | crates/gpui_platform_apple/* | crates/gpui_renderer_metal/*) native_macos=true backend=macos ;;
 
         # The iOS simulator smoke runs in daily.yml instead of on pull requests.
@@ -85,9 +84,14 @@ classify() {
         crates/gpui_renderer_wgpu/*) natives; linux=true web=true ;;
         crates/gpui_platform_web/*) natives; web=true ;;
 
-        # Examples, integration tests and benches only build on the native
-        # hosts, apart from the smoke example.
-        crates/gpui_platform/examples/*) natives; linux=true windows=true ;;
+        # Desktop tests also need the Linux display sessions.
+        # The AppKit binary also compiles the main-thread runner and its setup.
+        crates/gpui_platform/tests/native/runner.rs | crates/gpui_platform/tests/desktop/*)
+            natives
+            linux=true
+            test_crates+=(gpui_platform_macos)
+            ;;
+        crates/gpui_platform/tests/native/* | crates/gpui_platform/tests/lifecycle/*) natives; linux=true ;;
         crates/*/examples/* | crates/*/tests/* | crates/*/benches/*) natives ;;
 
         # Every other crate is shared by all platforms.
@@ -104,7 +108,7 @@ classify() {
         # script only needs the script linters, requested above.
         script/setup-sccache | script/setup-sccache.ps1) all ;;
         script/sync-lockfile | .github/scripts/web-browser-smoke.sh) web=true ;;
-        .github/scripts/linux-window-smoke.sh) linux=true ;;
+        .github/scripts/linux-window-tests.sh) linux=true ;;
         .github/actionlint.yaml | script/*) ;;
 
         # Markdown outside the crates is prose. Markdown inside a crate can be
@@ -152,7 +156,7 @@ if [[ "$native_linux$native_macos$native_windows" == *true* ]]; then
 fi
 
 platform=false
-if [[ "$linux$windows$web" == *true* ]]; then
+if [[ "$linux$web" == *true* ]]; then
     platform=true
 fi
 
@@ -165,7 +169,7 @@ if [[ -z "$guide_host" ]]; then
     testing_guide=true
 fi
 
-for job in native native_linux native_macos native_windows miri deps scripts platform linux windows web testing_guide; do
+for job in native native_linux native_macos native_windows miri deps scripts platform linux web testing_guide; do
     echo "$job=${!job}"
 done
 echo "test_crates=$test_scope"
