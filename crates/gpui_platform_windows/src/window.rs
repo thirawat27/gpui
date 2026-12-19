@@ -3343,6 +3343,67 @@ mod tests {
     }
 
     #[test]
+    fn mouse_leave_skips_a_closed_window_awaiting_destruction() -> anyhow::Result<()> {
+        use super::{LPARAM, SendMessageW, WPARAM};
+        use gpui::{PlatformInput, WindowBounds};
+        use std::rc::Rc;
+        use windows::Win32::UI::{
+            Controls::WM_MOUSELEAVE,
+            WindowsAndMessaging::{IsWindow, WM_LBUTTONDOWN},
+        };
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let closed = Rc::new(Cell::new(false));
+                let hover_changes = Rc::new(Cell::new(0));
+                let mouse_exits = Rc::new(Cell::new(0));
+                let callbacks = &inner.state.callbacks;
+                callbacks.hovered_status_change.set(Some(Box::new({
+                    let hover_changes = hover_changes.clone();
+                    move |_| hover_changes.update(|count| count + 1)
+                })));
+                // Close from the input callback, as a click handler does. The
+                // platform puts the callback back after the window is dropped.
+                callbacks.input.set(Some(Box::new({
+                    let mut cx = cx.clone();
+                    let closed = closed.clone();
+                    let mouse_exits = mouse_exits.clone();
+                    move |input| {
+                        match input {
+                            PlatformInput::MouseDown(_) => {
+                                let removed = cx.update(|window, _| window.remove_window());
+                                closed.set(removed.is_ok());
+                            }
+                            PlatformInput::MouseExited(_) => mouse_exits.update(|count| count + 1),
+                            _ => {}
+                        }
+                        Default::default()
+                    }
+                })));
+                // SAFETY: The messages carry no pointers and target this thread's window.
+                // Its queued destruction can't run before this task yields.
+                unsafe {
+                    SendMessageW(hwnd, WM_MOUSELEAVE, None, None);
+                    anyhow::ensure!((hover_changes.take(), mouse_exits.take()) == (1, 1));
+
+                    SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(LPARAM(0)));
+                    anyhow::ensure!(closed.get());
+                    anyhow::ensure!(IsWindow(Some(hwnd)).as_bool());
+                    SendMessageW(hwnd, WM_MOUSELEAVE, None, None);
+                }
+                anyhow::ensure!((hover_changes.get(), mouse_exits.get()) == (0, 0));
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
     fn registry_skips_a_window_destroyed_during_dispatch() -> anyhow::Result<()> {
         use gpui::{AppContext, Empty, WindowBounds, WindowOptions};
         use std::rc::Rc;

@@ -361,6 +361,11 @@ impl WindowsWindowInner {
         if let Some(platform) = self.resources.platform.upgrade() {
             platform.restore_cursor_visibility();
         }
+        // Closing a window hides its HWND, which can report that the mouse left
+        // before the queued destruction runs. GPUI has already removed the window.
+        if !self.is_registered() {
+            return Some(0);
+        }
         if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
             callback(false);
             self.state
