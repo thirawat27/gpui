@@ -20,15 +20,17 @@ use std::{
 };
 
 #[test]
-fn realtime_priority_bypasses_the_background_queue() {
-    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
-    let task = scheduler
-        .background()
-        .spawn_with_priority(Priority::RealtimeAudio, async {
-            std::thread::current().id()
-        });
-    assert_eq!(scheduler.pending_task_counts(), (0, 0));
-    assert_ne!(block_on(task), std::thread::current().id());
+#[allow(deprecated)]
+fn realtime_priority_stays_on_the_test_scheduler() {
+    TestScheduler::once(async |scheduler| {
+        let task = scheduler
+            .background()
+            .spawn_with_priority(Priority::RealtimeAudio, async {
+                std::cell::Cell::new(std::thread::current().id())
+            });
+        assert_eq!(scheduler.pending_task_counts(), (1, 0));
+        assert_eq!(task.await.get(), std::thread::current().id());
+    });
 }
 
 #[test]
@@ -38,6 +40,39 @@ fn test_foreground_executor_spawn() {
         task.await
     });
     assert_eq!(result, 42);
+}
+
+#[test]
+fn idle_polls_stay_on_the_custom_destination() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let (sender, queue) = flume::unbounded();
+    let executor = LocalExecutor::new(
+        scheduler.allocate_session_id(),
+        scheduler.clone(),
+        move |runnable| {
+            sender.send(runnable).unwrap();
+        },
+    );
+    let (wake, wait) = oneshot::channel();
+    let task = executor.spawn_when_idle(None, async move { wait.await.unwrap() });
+    queue.try_recv().unwrap().run();
+    wake.send(42).unwrap();
+    queue.try_recv().unwrap().run();
+    assert_eq!(task.now_or_never(), Some(42));
+    assert!(!scheduler.has_pending_tasks());
+}
+
+#[test]
+fn queued_idle_work_does_not_keep_the_scheduler_alive() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let weak = Arc::downgrade(&scheduler);
+    scheduler
+        .foreground()
+        .spawn_when_idle(None, async {})
+        .detach();
+    assert_eq!(scheduler.pending_task_counts(), (1, 0));
+    drop(scheduler);
+    assert!(weak.upgrade().is_none());
 }
 
 #[test]
@@ -130,6 +165,30 @@ fn test_background_executor_spawn() {
         let result = task.await;
         assert_eq!(result, 42);
     });
+}
+
+#[test]
+fn test_background_executor_spawn_blocking() {
+    TestScheduler::many(20, async |scheduler| {
+        let caller = std::thread::current().id();
+        let (send, receive) = std::sync::mpsc::channel();
+        let task = scheduler.background().spawn_blocking(move || {
+            assert_eq!(std::thread::current().id(), caller);
+            receive.try_recv().unwrap()
+        });
+        send.send(42).unwrap();
+        assert_eq!(task.await, 42);
+    });
+}
+
+#[test]
+fn spawn_blocking_cancelled_before_start() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let task = scheduler.background().spawn_blocking(|| {
+        panic!("cancelled work must not start");
+    });
+    drop(task);
+    scheduler.run();
 }
 
 #[test]

@@ -7,9 +7,9 @@ use gpui::{
     Animation, AnimationExt as _, AnyElement, AppContext as _, BoxShadow, Context, FocusHandle,
     FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, ListAlignment,
     ListOffset, ListState, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledText, Transformation,
-    UniformListScrollHandle, Window, anchored, div, ease_in_out, list, percentage, point, px, size,
-    svg, uniform_list,
+    StatefulInteractiveElement as _, Styled, StyledText, Transformation, UniformListScrollHandle,
+    Window, anchored, div, ease_in_out, list, percentage, point, px, relative, size, svg,
+    uniform_list,
 };
 
 use gpui::prelude::FluentBuilder as _;
@@ -595,12 +595,15 @@ pub(crate) fn layout() -> SceneSpec {
          E two rows; boxes wrapping in a narrow flex container; three boxes justified to the \
          start, center, end, with space between and with space around; growing items limited \
          by min and max widths (the middle one stops at 60 px, the last starts at 80 px); \
-         absolutely positioned children at each corner, one overflowing; and a popover anchored \
-         past the window's bottom right corner, which must be moved inside the window with an \
+         and absolutely positioned children at each corner, one overflowing. In the last row, \
+         a div, list and uniform list each measure 160 × 64 px inside a 200 px wide parent. \
+         Their 10% padding must leave identical 20 px gaps on all four sides. A popover anchored \
+         past the window's bottom right corner must move inside the window with an \
          8 px margin. Boxes are labelled so that a wrong order or size can be named.",
         size(px(900.), px(560.)),
         |palette, _, cx| {
             let palette = *palette;
+            let padded_list = ListState::new(1, ListAlignment::Top, px(0.));
             element_view(cx, move |window, _| {
                 let card = |name: &'static str, content: AnyElement| {
                     div()
@@ -687,6 +690,21 @@ pub(crate) fn layout() -> SceneSpec {
                     .child(item("TR").absolute().top_0().right_0())
                     .child(item("BL").absolute().bottom_0().left_0())
                     .child(item("BR+8").absolute().bottom(px(-8.)).right(px(-8.)));
+                fn padded(element: impl Styled + IntoElement, palette: &Palette) -> AnyElement {
+                    let frame = div().absolute().w(px(160.)).h_full().bg(palette.background);
+                    div()
+                        .relative()
+                        .w(px(200.))
+                        .child(frame)
+                        .child(element.w(px(160.)).h(px(64.)).p(relative(0.1)))
+                        .into_any_element()
+                }
+                let row = move || item("120 × 24").w_full();
+                let padded_div = div().child(row());
+                let variable = list(padded_list.clone(), move |_, _, _| row().into_any_element());
+                let uniform = uniform_list("padded", 1, move |range, _, _| {
+                    range.map(|_| row()).collect()
+                });
                 let viewport = window.viewport_size();
                 let popover = anchored()
                     .position(point(viewport.width - px(40.), viewport.height - px(30.)))
@@ -717,6 +735,11 @@ pub(crate) fn layout() -> SceneSpec {
                             .child(card("min / max width", min_max.into_any_element()))
                             .child(card("absolute", absolute.into_any_element())),
                     )
+                    .child(div().flex().gap_4().children([
+                        card("div · padding 10%", padded(padded_div, &palette)),
+                        card("list · padding 10%", padded(variable, &palette)),
+                        card("uniform_list · padding 10%", padded(uniform, &palette)),
+                    ]))
                     .child(popover)
             })
         },

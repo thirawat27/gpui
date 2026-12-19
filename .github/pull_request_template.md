@@ -24,5 +24,5 @@ Leave an item unticked and say why rather than ticking it anyway.
 
 - [ ] I've reviewed my diff for quality, security, reliability, and performance.
 - [ ] Tests cover the new or changed behavior.
-- [ ] I've added a fragment under `release_notes/` for changes applications could notice, or none is needed.
+- [ ] I've added a [release note fragment](https://github.com/zed-industries/gpui/blob/main/release_notes/README.md), or none is needed.
 - [ ] The fragment includes migration steps for nontrivial upgrades, or none are needed.

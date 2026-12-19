@@ -1,1 +1,0 @@
-gpui_scheduler: `BackgroundExecutor::spawn_with_priority` now runs `Priority::RealtimeAudio` tasks on a dedicated realtime thread, matching GPUI. ([#475](https://github.com/zed-industries/gpui/pull/475))

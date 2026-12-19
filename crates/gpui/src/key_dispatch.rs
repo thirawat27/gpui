@@ -25,9 +25,7 @@
 //! }
 //!```
 //!
-//! The keybindings themselves are managed independently by calling cx.bind_keys().
-//! (Though mostly when developing Zed itself, you just need to add a new line to
-//!  assets/keymaps/default-{platform}.json).
+//! Register the keybindings separately with `cx.bind_keys()`.
 //!
 //! ```ignore
 //! cx.bind_keys([
@@ -41,8 +39,8 @@
 //!
 //! In real apps, it is a little more complicated than this, because typically you have
 //! several nested views that each register keyboard handlers. In this case action matching
-//! bubbles up from the bottom. For example in Zed, the Workspace is the top-level view, which contains Pane's, which contain Editors. If there are conflicting keybindings defined
-//! then the Editor's bindings take precedence over the Pane's bindings, which take precedence over the Workspace.
+//! bubbles up from the bottom. For example, if a workspace contains a pane with a focused
+//! editor, the editor's bindings take precedence over the pane's, then the workspace's.
 //!
 //! In GPUI, keybindings are not limited to just single keystrokes, you can define
 //! sequences by separating the keys with a space:
@@ -58,8 +56,6 @@ use smallvec::SmallVec;
 use std::{
     any::{Any, TypeId},
     cell::RefCell,
-    mem,
-    ops::Range,
     rc::Rc,
 };
 
@@ -73,10 +69,26 @@ pub(crate) struct DispatchTree {
     pub(crate) context_stack: Vec<KeyContext>,
     view_stack: Vec<EntityId>,
     nodes: Vec<DispatchNode>,
-    focusable_node_ids: FxHashMap<FocusId, DispatchNodeId>,
-    view_node_ids: FxHashMap<EntityId, DispatchNodeId>,
+    /// Root dispatch node of the last committed frame.
+    root_node: Option<DispatchNodeId>,
+    /// Nodes freed by dropped frame records, reused before growing `nodes`.
+    free_nodes: Vec<usize>,
+    focusable_node_ids: FxHashMap<FocusId, SmallVec<[DispatchNodeId; 1]>>,
+    view_node_ids: FxHashMap<EntityId, SmallVec<[DispatchNodeId; 1]>>,
+    /// Focus, view, and reparent updates recorded during the in-progress frame and
+    /// published at end-of-frame sweep so prepaint queries see the committed tree.
+    pending_updates: Vec<PendingDispatchUpdate>,
     keymap: Rc<RefCell<Keymap>>,
     action_registry: Rc<ActionRegistry>,
+}
+
+enum PendingDispatchUpdate {
+    Focus(FocusId, DispatchNodeId),
+    View(EntityId, DispatchNodeId),
+    Reparent {
+        node: DispatchNodeId,
+        parent: Option<DispatchNodeId>,
+    },
 }
 
 #[derive(Default)]
@@ -88,28 +100,6 @@ pub(crate) struct DispatchNode {
     focus_id: Option<FocusId>,
     view_id: Option<EntityId>,
     parent: Option<DispatchNodeId>,
-}
-
-pub(crate) struct ReusedSubtree {
-    old_range: Range<usize>,
-    new_range: Range<usize>,
-    contains_focus: bool,
-}
-
-impl ReusedSubtree {
-    pub(crate) fn refresh_node_id(&self, node_id: DispatchNodeId) -> DispatchNodeId {
-        debug_assert!(
-            self.old_range.contains(&node_id.0),
-            "node {} was not part of the reused subtree {:?}",
-            node_id.0,
-            self.old_range
-        );
-        DispatchNodeId((node_id.0 - self.old_range.start) + self.new_range.start)
-    }
-
-    pub(crate) fn contains_focus(&self) -> bool {
-        self.contains_focus
-    }
 }
 
 #[derive(Default, Debug)]
@@ -151,51 +141,141 @@ pub(crate) struct DispatchSnapshot {
 }
 
 impl DispatchTree {
+    /// Snapshots every live dispatch node in canonical pre-order DFS order built from
+    /// `live_nodes` (from `FrameRecords::live_dispatch_nodes`, which preserves sibling
+    /// prepaint order within each parent) so cross-window oracle comparisons don't depend
+    /// on free-list slot numbering, while verifying that no live node is leaked or orphaned.
     #[cfg(test)]
-    pub(crate) fn snapshot(&self) -> Vec<DispatchSnapshot> {
-        for (&id, &node) in &self.focusable_node_ids {
-            assert_eq!(self.node(node).focus_id, Some(id), "stale focus lookup");
+    pub(crate) fn snapshot_live_nodes(
+        &self,
+        live_nodes: &[DispatchNodeId],
+    ) -> (Vec<DispatchSnapshot>, FxHashMap<DispatchNodeId, usize>) {
+        let mut is_free = vec![false; self.nodes.len()];
+        for &ix in &self.free_nodes {
+            assert!(!is_free[ix], "duplicate free dispatch node {ix}");
+            is_free[ix] = true;
         }
-        for (&id, &node) in &self.view_node_ids {
-            assert_eq!(self.node(node).view_id, Some(id), "stale view lookup");
+        for (&id, nodes) in &self.focusable_node_ids {
+            assert!(!nodes.is_empty(), "empty focus lookup entry");
+            for &node in nodes {
+                assert!(!is_free[node.0], "focus points to freed node {}", node.0);
+                assert_eq!(self.node(node).focus_id, Some(id), "stale focus lookup");
+            }
         }
-        self.nodes
-            .iter()
-            .enumerate()
-            .map(|(ix, node)| {
-                if let Some(id) = node.focus_id {
-                    assert!(
-                        self.focusable_node_ids.contains_key(&id),
-                        "missing focus at {ix}"
-                    );
-                }
-                if let Some(id) = node.view_id {
-                    assert!(self.view_node_ids.contains_key(&id), "missing view at {ix}");
-                }
-                assert!(
-                    node.parent.is_none_or(|parent| parent.0 < ix),
-                    "invalid dispatch parent at {ix}"
-                );
-                DispatchSnapshot {
-                    parent: node.parent.map(|parent| parent.0),
-                    view: node.view_id.is_some(),
-                    focusable: node.focus_id.is_some(),
-                    context: node.context.clone(),
-                    keys: node.key_listeners.len(),
-                    modifiers: node.modifiers_changed_listeners.len(),
-                    actions: node
-                        .action_listeners
-                        .iter()
-                        .map(|listener| listener.action_type)
-                        .collect(),
-                }
-            })
-            .collect()
-    }
+        for (&id, nodes) in &self.view_node_ids {
+            assert!(!nodes.is_empty(), "empty view lookup entry");
+            for &node in nodes {
+                assert!(!is_free[node.0], "view points to freed node {}", node.0);
+                assert_eq!(self.node(node).view_id, Some(id), "stale view lookup");
+            }
+        }
 
-    #[cfg(test)]
-    pub(crate) fn focus_index(&self, id: FocusId) -> Option<usize> {
-        self.focusable_node_id(id).map(|node| node.0)
+        let live_count = is_free.iter().filter(|&&free| !free).count();
+        assert_eq!(
+            live_nodes.len(),
+            live_count,
+            "live dispatch node count mismatch (records={} vs live={live_count})",
+            live_nodes.len()
+        );
+        if live_count == 0 {
+            return (Vec::new(), FxHashMap::default());
+        }
+
+        let mut seen = vec![false; self.nodes.len()];
+        let mut roots = Vec::new();
+        let mut children: Vec<SmallVec<[DispatchNodeId; 4]>> =
+            vec![SmallVec::new(); self.nodes.len()];
+        for &node_id in live_nodes {
+            assert!(
+                !is_free[node_id.0],
+                "record dispatch node {} is freed",
+                node_id.0
+            );
+            assert!(
+                !seen[node_id.0],
+                "duplicate dispatch node {} across records",
+                node_id.0
+            );
+            seen[node_id.0] = true;
+            if let Some(parent) = self.nodes[node_id.0].parent {
+                assert!(
+                    !is_free[parent.0],
+                    "live dispatch node {} has freed parent {}",
+                    node_id.0, parent.0
+                );
+                children[parent.0].push(node_id);
+            } else {
+                roots.push(node_id);
+            }
+        }
+        assert_eq!(
+            roots.first().copied(),
+            self.root_node,
+            "first root dispatch node mismatch"
+        );
+
+        let mut order = Vec::with_capacity(live_count);
+        let mut stack: Vec<DispatchNodeId> = roots.into_iter().rev().collect();
+        while let Some(node_id) = stack.pop() {
+            order.push(node_id);
+            for &child in children[node_id.0].iter().rev() {
+                stack.push(child);
+            }
+        }
+        assert_eq!(
+            order.len(),
+            live_count,
+            "orphaned or cyclic dispatch nodes (reachable={} vs live={live_count})",
+            order.len()
+        );
+
+        let mut indices = FxHashMap::default();
+        indices.reserve(live_count);
+        for (canonical_ix, &node_id) in order.iter().enumerate() {
+            indices.insert(node_id, canonical_ix);
+        }
+
+        let mut snapshots = Vec::with_capacity(live_count);
+        for &node_id in &order {
+            let node = &self.nodes[node_id.0];
+            if let Some(id) = node.focus_id {
+                assert!(
+                    self.focusable_node_ids
+                        .get(&id)
+                        .is_some_and(|nodes| nodes.contains(&node_id)),
+                    "missing focus at {}",
+                    node_id.0
+                );
+            }
+            if let Some(id) = node.view_id {
+                assert!(
+                    self.view_node_ids
+                        .get(&id)
+                        .is_some_and(|nodes| nodes.contains(&node_id)),
+                    "missing view at {}",
+                    node_id.0
+                );
+            }
+            let parent = node.parent.map(|parent| {
+                *indices
+                    .get(&parent)
+                    .expect("live dispatch node has parent outside live frame order")
+            });
+            snapshots.push(DispatchSnapshot {
+                parent,
+                view: node.view_id.is_some(),
+                focusable: node.focus_id.is_some(),
+                context: node.context.clone(),
+                keys: node.key_listeners.len(),
+                modifiers: node.modifiers_changed_listeners.len(),
+                actions: node
+                    .action_listeners
+                    .iter()
+                    .map(|listener| listener.action_type)
+                    .collect(),
+            });
+        }
+        (snapshots, indices)
     }
 
     pub(crate) fn new(keymap: Rc<RefCell<Keymap>>, action_registry: Rc<ActionRegistry>) -> Self {
@@ -204,34 +284,49 @@ impl DispatchTree {
             context_stack: Vec::new(),
             view_stack: Vec::new(),
             nodes: Vec::new(),
+            root_node: None,
+            free_nodes: Vec::new(),
             focusable_node_ids: FxHashMap::default(),
             view_node_ids: FxHashMap::default(),
+            pending_updates: Vec::new(),
             keymap,
             action_registry,
         }
     }
 
-    pub(crate) fn clear(&mut self) {
+    /// Clears the active traversal stacks before starting a new frame while keeping
+    /// the previously committed `root_node` and lookup maps intact for prepaint queries.
+    pub(crate) fn deactivate(&mut self) {
         self.node_stack.clear();
         self.context_stack.clear();
         self.view_stack.clear();
-        self.nodes.clear();
-        self.focusable_node_ids.clear();
-        self.view_node_ids.clear();
+        self.pending_updates.clear();
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.nodes.len()
+    pub(crate) fn pending_updates_len(&self) -> usize {
+        self.pending_updates.len()
+    }
+
+    pub(crate) fn truncate_pending_updates(&mut self, len: usize) {
+        self.pending_updates.truncate(len);
+    }
+
+    fn allocate_node(&mut self, parent: Option<DispatchNodeId>) -> DispatchNodeId {
+        if let Some(index) = self.free_nodes.pop() {
+            self.nodes[index].parent = parent;
+            DispatchNodeId(index)
+        } else {
+            self.nodes.push(DispatchNode {
+                parent,
+                ..Default::default()
+            });
+            DispatchNodeId(self.nodes.len() - 1)
+        }
     }
 
     pub(crate) fn push_node(&mut self) -> DispatchNodeId {
         let parent = self.node_stack.last().copied();
-        let node_id = DispatchNodeId(self.nodes.len());
-
-        self.nodes.push(DispatchNode {
-            parent,
-            ..Default::default()
-        });
+        let node_id = self.allocate_node(parent);
         self.node_stack.push(node_id);
         node_id
     }
@@ -256,6 +351,10 @@ impl DispatchTree {
 
             let mut current_node_id = Some(node_id);
             while let Some(node_id) = current_node_id {
+                if self.node_stack.len() > self.nodes.len() {
+                    debug_assert!(false, "dispatch node {node_id:?} is under itself");
+                    break;
+                }
                 let node = &self.nodes[node_id.0];
                 if let Some(context) = node.context.clone() {
                     self.context_stack.push(context);
@@ -281,14 +380,16 @@ impl DispatchTree {
     pub(crate) fn set_focus_id(&mut self, focus_id: FocusId) {
         let node_id = *self.node_stack.last().unwrap();
         self.nodes[node_id.0].focus_id = Some(focus_id);
-        self.focusable_node_ids.insert(focus_id, node_id);
+        self.pending_updates
+            .push(PendingDispatchUpdate::Focus(focus_id, node_id));
     }
 
     pub(crate) fn set_view_id(&mut self, view_id: EntityId) {
         if self.view_stack.last().copied() != Some(view_id) {
             let node_id = *self.node_stack.last().unwrap();
             self.nodes[node_id.0].view_id = Some(view_id);
-            self.view_node_ids.insert(view_id, node_id);
+            self.pending_updates
+                .push(PendingDispatchUpdate::View(view_id, node_id));
             self.view_stack.push(view_id);
         }
     }
@@ -304,81 +405,84 @@ impl DispatchTree {
         self.node_stack.pop();
     }
 
-    fn move_node(&mut self, source: &mut DispatchNode) {
-        self.push_node();
-        if let Some(context) = source.context.clone() {
-            self.set_key_context(context);
-        }
-        if let Some(focus_id) = source.focus_id {
-            self.set_focus_id(focus_id);
-        }
-        if let Some(view_id) = source.view_id {
-            self.set_view_id(view_id);
-        }
-
-        let target = self.active_node();
-        target.key_listeners = mem::take(&mut source.key_listeners);
-        target.action_listeners = mem::take(&mut source.action_listeners);
-        target.modifiers_changed_listeners = mem::take(&mut source.modifiers_changed_listeners);
+    /// Queues reparenting `id` (and its entire subtree) under `parent` for end-of-frame publication.
+    pub(crate) fn set_parent(&mut self, id: DispatchNodeId, parent: Option<DispatchNodeId>) {
+        self.pending_updates
+            .push(PendingDispatchUpdate::Reparent { node: id, parent });
     }
 
-    pub(crate) fn reuse_subtree(
-        &mut self,
-        old_range: Range<usize>,
-        source: &mut Self,
-        focus: Option<FocusId>,
-    ) -> ReusedSubtree {
-        let new_range = self.nodes.len()..self.nodes.len() + old_range.len();
-
-        let mut contains_focus = false;
-        let mut source_stack = vec![];
-        for (source_node_id, source_node) in source
-            .nodes
-            .iter_mut()
-            .enumerate()
-            .skip(old_range.start)
-            .take(old_range.len())
-        {
-            let source_node_id = DispatchNodeId(source_node_id);
-            while let Some(source_ancestor) = source_stack.last() {
-                if source_node.parent == Some(*source_ancestor) {
-                    break;
-                } else {
-                    source_stack.pop();
-                    self.pop_node();
+    /// Applies queued focus/view/reparent updates and commits `root_node` after freeing
+    /// obsolete nodes from the previous frame.
+    pub(crate) fn publish(&mut self, root_node: Option<DispatchNodeId>) {
+        self.root_node = root_node;
+        for update in self.pending_updates.drain(..) {
+            match update {
+                PendingDispatchUpdate::Focus(focus_id, node_id) => {
+                    if self.nodes.get(node_id.0).and_then(|node| node.focus_id) == Some(focus_id) {
+                        let entries = self.focusable_node_ids.entry(focus_id).or_default();
+                        if !entries.contains(&node_id) {
+                            entries.push(node_id);
+                        }
+                    }
+                }
+                PendingDispatchUpdate::View(view_id, node_id) => {
+                    if self.nodes.get(node_id.0).and_then(|node| node.view_id) == Some(view_id) {
+                        let entries = self.view_node_ids.entry(view_id).or_default();
+                        if !entries.contains(&node_id) {
+                            entries.push(node_id);
+                        }
+                    }
+                }
+                PendingDispatchUpdate::Reparent { node, parent } => {
+                    if let Some(entry) = self.nodes.get_mut(node.0) {
+                        entry.parent = parent;
+                    }
                 }
             }
-
-            source_stack.push(source_node_id);
-            if source_node.focus_id.is_some() && source_node.focus_id == focus {
-                contains_focus = true;
-            }
-            self.move_node(source_node);
-        }
-
-        while !source_stack.is_empty() {
-            source_stack.pop();
-            self.pop_node();
-        }
-
-        ReusedSubtree {
-            old_range,
-            new_range,
-            contains_focus,
         }
     }
 
-    pub(crate) fn truncate(&mut self, index: usize) {
-        for node in &self.nodes[index..] {
-            if let Some(focus_id) = node.focus_id {
-                self.focusable_node_ids.remove(&focus_id);
-            }
-
-            if let Some(view_id) = node.view_id {
-                self.view_node_ids.remove(&view_id);
+    /// Clears paint-phase listeners and key context on `ids` while preserving prepaint
+    /// structure (`parent`, `focus_id`, `view_id`) for hidden cached records.
+    pub(crate) fn clear_paint_state(&mut self, ids: impl IntoIterator<Item = DispatchNodeId>) {
+        for id in ids {
+            if let Some(node) = self.nodes.get_mut(id.0) {
+                node.clear_paint_state();
             }
         }
-        self.nodes.truncate(index);
+    }
+
+    /// Releases `ids` back to the free-list and removes their exact focus/view entries.
+    pub(crate) fn free_nodes(&mut self, ids: impl IntoIterator<Item = DispatchNodeId>) {
+        for id in ids {
+            let Some(node) = self.nodes.get_mut(id.0) else {
+                continue;
+            };
+            if let Some(focus_id) = node.focus_id {
+                Self::remove_lookup_entry(&mut self.focusable_node_ids, &focus_id, id);
+            }
+            if let Some(view_id) = node.view_id {
+                Self::remove_lookup_entry(&mut self.view_node_ids, &view_id, id);
+            }
+            node.clear_paint_state();
+            node.focus_id = None;
+            node.view_id = None;
+            node.parent = None;
+            self.free_nodes.push(id.0);
+        }
+    }
+
+    fn remove_lookup_entry<K: Eq + std::hash::Hash>(
+        map: &mut FxHashMap<K, SmallVec<[DispatchNodeId; 1]>>,
+        key: &K,
+        node_id: DispatchNodeId,
+    ) {
+        if let Some(entries) = map.get_mut(key) {
+            entries.retain(|&mut id| id != node_id);
+            if entries.is_empty() {
+                map.remove(key);
+            }
+        }
     }
 
     pub(crate) fn on_key_event(&mut self, listener: KeyListener) {
@@ -409,10 +513,16 @@ impl DispatchTree {
             return true;
         }
 
-        if let Some(parent_node_id) = self.focusable_node_ids.get(&parent) {
-            let mut current_node_id = self.focusable_node_ids.get(&child).copied();
+        let (Some(parent_nodes), Some(child_nodes)) = (
+            self.focusable_node_ids.get(&parent),
+            self.focusable_node_ids.get(&child),
+        ) else {
+            return false;
+        };
+        for &child_node_id in child_nodes {
+            let mut current_node_id = Some(child_node_id);
             while let Some(node_id) = current_node_id {
-                if node_id == *parent_node_id {
+                if parent_nodes.contains(&node_id) {
                     return true;
                 }
                 current_node_id = self.nodes[node_id.0].parent;
@@ -421,7 +531,7 @@ impl DispatchTree {
         false
     }
 
-    pub(crate) fn available_actions(&self, target: DispatchNodeId) -> Vec<Box<dyn Action>> {
+    pub(crate) fn available_actions(&self, target: Option<DispatchNodeId>) -> Vec<Box<dyn Action>> {
         let mut actions = Vec::<Box<dyn Action>>::new();
         for node_id in self.dispatch_path(target) {
             let node = &self.nodes[node_id.0];
@@ -440,7 +550,11 @@ impl DispatchTree {
         actions
     }
 
-    pub(crate) fn is_action_available(&self, action: &dyn Action, target: DispatchNodeId) -> bool {
+    pub(crate) fn is_action_available(
+        &self,
+        action: &dyn Action,
+        target: Option<DispatchNodeId>,
+    ) -> bool {
         for node_id in self.dispatch_path(target) {
             let node = &self.nodes[node_id.0];
             if node
@@ -468,10 +582,7 @@ impl DispatchTree {
         // methods, but this can't be done very cleanly since keymap must be borrowed.
         let keymap = self.keymap.borrow();
         keymap
-            .bindings_for_action(action)
-            .filter(|binding| {
-                Self::binding_matches_predicate_and_not_shadowed(&keymap, binding, context_stack)
-            })
+            .bindings_for_action_in_context(action, context_stack)
             .cloned()
             .collect()
     }
@@ -485,25 +596,9 @@ impl DispatchTree {
     ) -> Option<KeyBinding> {
         let keymap = self.keymap.borrow();
         keymap
-            .bindings_for_action(action)
-            .rev()
-            .find(|binding| {
-                Self::binding_matches_predicate_and_not_shadowed(&keymap, binding, context_stack)
-            })
+            .bindings_for_action_in_context(action, context_stack)
+            .next_back()
             .cloned()
-    }
-
-    fn binding_matches_predicate_and_not_shadowed(
-        keymap: &Keymap,
-        binding: &KeyBinding,
-        context_stack: &[KeyContext],
-    ) -> bool {
-        let (bindings, _) = keymap.bindings_for_input(&binding.keystrokes, context_stack);
-        if let Some(found) = bindings.iter().next() {
-            found.action.partial_eq(binding.action.as_ref())
-        } else {
-            false
-        }
     }
 
     pub(crate) fn bindings_for_input(
@@ -621,9 +716,12 @@ impl DispatchTree {
         (input, to_replay)
     }
 
-    pub(crate) fn dispatch_path(&self, target: DispatchNodeId) -> SmallVec<[DispatchNodeId; 32]> {
+    pub(crate) fn dispatch_path(
+        &self,
+        target: Option<DispatchNodeId>,
+    ) -> SmallVec<[DispatchNodeId; 32]> {
         let mut dispatch_path: SmallVec<[DispatchNodeId; 32]> = SmallVec::new();
-        let mut current_node_id = Some(target);
+        let mut current_node_id = target;
         while let Some(node_id) = current_node_id {
             dispatch_path.push(node_id);
             current_node_id = self.nodes.get(node_id.0).and_then(|node| node.parent);
@@ -634,7 +732,7 @@ impl DispatchTree {
 
     pub(crate) fn focus_path(&self, focus_id: FocusId) -> SmallVec<[FocusId; 8]> {
         let mut focus_path: SmallVec<[FocusId; 8]> = SmallVec::new();
-        let mut current_node_id = self.focusable_node_ids.get(&focus_id).copied();
+        let mut current_node_id = self.focusable_node_id(focus_id);
         while let Some(node_id) = current_node_id {
             let node = self.node(node_id);
             if let Some(focus_id) = node.focus_id {
@@ -646,14 +744,20 @@ impl DispatchTree {
         focus_path
     }
 
-    pub(crate) fn view_path_reversed(&self, view_id: EntityId) -> impl Iterator<Item = EntityId> {
-        let current_node_id = self.view_node_ids.get(&view_id).copied();
-
-        std::iter::successors(
-            current_node_id.map(|node_id| self.node(node_id)),
-            |node_id| Some(self.node(node_id.parent?)),
-        )
-        .filter_map(|node| node.view_id)
+    pub(crate) fn view_path_reversed(
+        &self,
+        view_id: EntityId,
+    ) -> impl Iterator<Item = EntityId> + '_ {
+        self.view_node_ids
+            .get(&view_id)
+            .into_iter()
+            .flat_map(|nodes| nodes.iter().copied())
+            .flat_map(move |node_id| {
+                std::iter::successors(Some(self.node(node_id)), |node| {
+                    Some(self.node(node.parent?))
+                })
+                .filter_map(|node| node.view_id)
+            })
     }
 
     pub(crate) fn node(&self, node_id: DispatchNodeId) -> &DispatchNode {
@@ -666,16 +770,43 @@ impl DispatchTree {
     }
 
     pub(crate) fn focusable_node_id(&self, target: FocusId) -> Option<DispatchNodeId> {
-        self.focusable_node_ids.get(&target).copied()
+        self.focusable_node_ids
+            .get(&target)
+            .and_then(|nodes| nodes.last().copied())
     }
 
-    pub(crate) fn root_node_id(&self) -> DispatchNodeId {
-        debug_assert!(!self.nodes.is_empty());
-        DispatchNodeId(0)
+    /// Returns whether `focus_id` belongs to `subtree_root` or any of its descendants.
+    pub(crate) fn focus_is_within(&self, focus_id: FocusId, subtree_root: DispatchNodeId) -> bool {
+        let Some(nodes) = self.focusable_node_ids.get(&focus_id) else {
+            return false;
+        };
+        for &start in nodes {
+            let mut current = Some(start);
+            while let Some(node_id) = current {
+                if node_id == subtree_root {
+                    return true;
+                }
+                current = self.nodes.get(node_id.0).and_then(|node| node.parent);
+            }
+        }
+        false
+    }
+
+    pub(crate) fn root_node_id(&self) -> Option<DispatchNodeId> {
+        self.root_node
     }
 
     pub(crate) fn active_node_id(&self) -> Option<DispatchNodeId> {
         self.node_stack.last().copied()
+    }
+}
+
+impl DispatchNode {
+    fn clear_paint_state(&mut self) {
+        self.key_listeners.clear();
+        self.action_listeners.clear();
+        self.modifiers_changed_listeners.clear();
+        self.context = None;
     }
 }
 
@@ -1193,7 +1324,7 @@ mod tests {
         tree.set_key_context(KeyContext::parse("ContextB").unwrap());
         tree.pop_node();
 
-        let dispatch_path = tree.dispatch_path(node_id);
+        let dispatch_path = tree.dispatch_path(Some(node_id));
         let result = dispatch(&mut tree, SmallVec::new(), "space", &dispatch_path);
 
         assert_eq!(result.pending.len(), 1);
@@ -2384,6 +2515,49 @@ mod tests {
         cx.update(|window, _| assert!(window.pending_input_is_none()));
         assert_eq!(action_count.get(), 0);
         assert_eq!(secondary_action_count.get(), 0);
+    }
+
+    #[crate::test]
+    fn text_input_hides_cursor_until_mouse_motion(cx: &mut TestAppContext) {
+        use crate::{CursorHideMode, point, px};
+
+        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        test.update_in(cx, |test, window, cx| {
+            window.focus(&test.focus_handle, cx);
+            window.activate_window();
+        });
+        let mut platform = cx.test_window(cx.window_handle());
+        let mut handler = platform.take_input_handler().unwrap();
+        handler.replace_and_mark_text_in_range(None, "", None);
+        handler.replace_text_in_range(None, "");
+        assert!(cx.update(|_, cx| cx.is_cursor_visible()));
+
+        handler.replace_and_mark_text_in_range(None, "ni", Some(2..2));
+        platform.set_input_handler(handler);
+        assert!(!cx.update(|_, cx| cx.is_cursor_visible()));
+        test.update(cx, |test, _| assert_eq!(test.text.take(), "ni"));
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::default());
+        assert!(cx.update(|_, cx| cx.is_cursor_visible()));
+
+        let mut handler = platform.take_input_handler().unwrap();
+        handler.commit_text_on_pointer_press("ni");
+        test.update(cx, |test, _| assert_eq!(test.text.take(), "ni"));
+        assert!(cx.update(|_, cx| cx.is_cursor_visible()));
+        cx.update(|_, cx| cx.set_cursor_hide_mode(CursorHideMode::OnTyping));
+        handler.replace_text_in_range(None, "你");
+        platform.set_input_handler(handler);
+        assert!(!cx.update(|_, cx| cx.is_cursor_visible()));
+        cx.update(|window, cx| {
+            window.simulate_mouse_move(point(px(20.), px(20.)), cx);
+            assert!(cx.is_cursor_visible());
+            cx.set_cursor_hide_mode(CursorHideMode::Never);
+        });
+        let mut handler = platform.take_input_handler().unwrap();
+        handler.replace_and_mark_text_in_range(None, "a", None);
+        handler.replace_text_in_range(None, "b");
+        platform.set_input_handler(handler);
+        assert!(cx.update(|_, cx| cx.is_cursor_visible()));
+        test.update(cx, |test, _| assert_eq!(test.text.take(), "你ab"));
     }
 
     #[crate::test]

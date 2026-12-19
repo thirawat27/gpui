@@ -82,7 +82,7 @@ CORE = {
     # primarily stress GPU overdraw, not draw ordering; GPU queue backpressure makes
     # their instruction counts vary by up to ~16% within a run.
     "primitives": (
-        r"^Primitives/(scene/[a-z]+-1024(-seed-\d+)?|paint/case/grid-1024)$"
+        r"^Primitives/(scene/[a-z]+-1024(-seed-[0-9]+)?|paint/case/grid-1024)$"
     ),
     "inspector_render": (
         r"^closed_inspector_(grid/case/1000-nodes|panel/case/500-rows)-0-cycles$"
@@ -208,32 +208,54 @@ def verify_distinct_artifacts(revisions):
                 )
 
 
-def measure(binary, identifier, directory, environment, timeout, slow):
+def measure_batch(binary, identifiers, directory, environment, timeout, slow):
     directory.mkdir(parents=True, exist_ok=True)
     environment = dict(environment, CRITERION_HOME=str(directory / "criterion"))
-    command = [str(binary), "--bench", "^" + re.escape(identifier) + "$", "--noplot"]
+    pattern = "^(" + "|".join(re.escape(value) for value in identifiers) + ")$"
+    command = [str(binary), "--bench", pattern, "--noplot"]
     if not slow:
         command += FAST
     elapsed = run(command, cwd=directory, environment=environment,
                   log=directory / "run.log", timeout=timeout)
-    samples = list((directory / "criterion").glob("**/new/sample.json"))
-    if len(samples) != 1:
-        raise RuntimeError(f"expected one measured case, got {len(samples)}: {directory}")
-    sample = json.loads(samples[0].read_text())
-    counts = [total / count for total, count in zip(sample["times"], sample["iters"])]
-    wall = re.search(
-        r"wall time per iteration: median ([\d.]+) (\S+) \(min ([\d.]+), max ([\d.]+)",
-        (directory / "run.log").read_text(),
-    )
-    if wall is None:
-        raise RuntimeError(f"missing wall-time secondary: {directory / 'run.log'}")
+    samples_by_id = {}
+    for bench_json in (directory / "criterion").glob("**/new/benchmark.json"):
+        info = json.loads(bench_json.read_text())
+        sample_path = bench_json.parent / "sample.json"
+        if sample_path.exists():
+            samples_by_id[info["full_id"]] = json.loads(sample_path.read_text())
+    log_text = (directory / "run.log").read_text()
+    anchors = []
+    for identifier in identifiers:
+        marker = f"Benchmarking {identifier}\n"
+        pos = log_text.find(marker)
+        if pos < 0:
+            raise RuntimeError(f"missing benchmark output for {identifier}: {directory / 'run.log'}")
+        anchors.append((pos, identifier))
+    anchors.sort()
+    blocks = {}
+    for index, (start, identifier) in enumerate(anchors):
+        end = anchors[index + 1][0] if index + 1 < len(anchors) else len(log_text)
+        blocks[identifier] = log_text[start:end]
     units = {"ns": 1e-9, "µs": 1e-6, "us": 1e-6, "ms": 1e-3, "s": 1}
-    return {
-        "instructions": statistics.median(counts),
-        "sample_min": min(counts), "sample_max": max(counts),
-        "wall_seconds": float(wall[1]) * units[wall[2]],
-        "elapsed_seconds": elapsed, "iterations": sum(sample["iters"]),
-    }
+    measured = {}
+    for identifier in identifiers:
+        sample = samples_by_id.get(identifier)
+        if sample is None:
+            raise RuntimeError(f"missing sample.json for {identifier}: {directory}")
+        counts = [total / count for total, count in zip(sample["times"], sample["iters"])]
+        wall = re.search(
+            r"wall time per iteration: median ([\d.]+) (\S+) \(min ([\d.]+), max ([\d.]+)",
+            blocks[identifier],
+        )
+        if wall is None:
+            raise RuntimeError(f"missing wall-time secondary for {identifier}: {directory / 'run.log'}")
+        measured[identifier] = {
+            "instructions": statistics.median(counts),
+            "sample_min": min(counts), "sample_max": max(counts),
+            "wall_seconds": float(wall[1]) * units[wall[2]],
+            "elapsed_seconds": elapsed / len(identifiers), "iterations": sum(sample["iters"]),
+        }
+    return measured
 
 
 def spread(values):
@@ -317,20 +339,24 @@ def main():
                      "--measurement-time", "0.3"], cwd=output, environment=environment,
                     log=output / f"smoke-{index}-{target}{mode}.log", timeout=args.timeout)
     results = {}
-    print("Measuring sequentially; instructions are foreground retired instructions per frame/operation.",
+    print("Measuring sequentially (batched per target & repetition); instructions are foreground retired instructions per frame/operation.",
           flush=True)
     print(f"{'benchmark':76} {'base M':>9} {'new M':>9} {'change':>9} "
           f"{'spread B/N':>14} {'wall ms B/N':>17} {'run s B/N':>13}", flush=True)
     for target, identifiers in cases.items():
+        if not identifiers:
+            continue
+        target_results = {identifier: [[], []] for identifier in identifiers}
+        for repetition in range(args.repetitions):
+            for index in ([0, 1] if repetition % 2 == 0 else [1, 0]):
+                revision = revisions[index]
+                directory = output / f"{target}-{repetition}-{index}"
+                batch = measure_batch(revision["binaries"][target], identifiers, directory,
+                                      environment, args.timeout, args.slow)
+                for identifier, metrics in batch.items():
+                    target_results[identifier][index].append(metrics)
         for identifier in identifiers:
-            pair = [[], []]
-            case_number = len(results)
-            for repetition in range(args.repetitions):
-                for index in ([0, 1] if repetition % 2 == 0 else [1, 0]):
-                    revision = revisions[index]
-                    directory = output / f"{case_number:03}-{repetition}-{index}"
-                    pair[index].append(measure(revision["binaries"][target], identifier, directory,
-                                               environment, args.timeout, args.slow))
+            pair = target_results[identifier]
             results[identifier] = pair
             instruction_runs = [[value["instructions"] for value in side] for side in pair]
             baseline, candidate = map(statistics.median, instruction_runs)
@@ -355,17 +381,17 @@ def main():
                 print(f"  NOTE: within-run instruction sample range B/N "
                       f"{sample_ranges[0]:.2f}/{sample_ranges[1]:.2f}%; "
                       "inspect raw samples for drift/outliers before judging a change.", flush=True)
-            summary = {
-                "configuration": vars(args) | {"cache": str(cache)},
-                "revisions": [{key: value for key, value in revision.items() if key != "binaries"}
-                              for revision in revisions],
-                "results": results,
-                "cases": cases,
-                "environment": {name: value for name, value in environment.items()
-                                if name in ("BENCH_MEASUREMENT", "SEED", "ITERATIONS",
-                                            "RUSTFLAGS")},
-            }
-            (output / "summary.json").write_text(json.dumps(summary, indent=2, default=str) + "\n")
+        summary = {
+            "configuration": vars(args) | {"cache": str(cache)},
+            "revisions": [{key: value for key, value in revision.items() if key != "binaries"}
+                          for revision in revisions],
+            "results": results,
+            "cases": cases,
+            "environment": {name: value for name, value in environment.items()
+                            if name in ("BENCH_MEASUREMENT", "SEED", "ITERATIONS",
+                                        "RUSTFLAGS")},
+        }
+        (output / "summary.json").write_text(json.dumps(summary, indent=2, default=str) + "\n")
     for index, revision in enumerate(revisions):
         seconds = sum(value["elapsed_seconds"] for pair in results.values() for value in pair[index])
         print(f"{revision['commit'][:12]}: build {revision['build_seconds']:.2f}s, "

@@ -1,17 +1,33 @@
 # Release notes
 
-Add a Markdown file in the same PR as any change an application using GPUI's
-published crates could notice. This includes public API changes, observable
-bug fixes, platform support, system requirements and behavior on a single
-backend. CI, tests, benchmarks, examples, internal refactors, docs and tooling
-behind `bench-support` or `test-support` don't need notes.
+Add a Markdown file in the same PR for breaking changes, noteworthy new
+features, observable behavior changes and bug fixes, or changes to platform
+support or system requirements. This applies even if only one backend changes.
+Include any nontrivial migration steps in the same fragment as the change.
+
+Minor additions to the public API, like exposing an existing accessor or
+adding a convenience method, don't need a note unless they give applications
+a noteworthy new capability.
+
+CI, tests, benchmarks, examples, internal refactors, docs and tooling behind
+`bench-support` or `test-support` don't need notes.
+
+## Deprecations
+
+When renaming or removing public API, prefer keeping a deprecated alias
+for one release so applications can migrate. If preserving compatibility
+would change the final API design, make the breaking change instead.
+Every deprecation must specify
+`#[deprecated(since = "X.Y.Z", note = "use … instead")]`. Use the first
+release that ships the deprecation, not the removal version. For unreleased
+changes, use the planned next version and verify it at release time.
 
 ## Adding an entry
 
 Choose a directory, creating it if needed:
 
 - `breaking/`: changes that can break existing code. Say how to migrate.
-- `added/`: new APIs and features.
+- `added/`: noteworthy new APIs and features.
 - `changed/`: other changes to existing behavior.
 - `fixed/`: bug fixes.
 

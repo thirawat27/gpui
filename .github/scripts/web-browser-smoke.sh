@@ -18,7 +18,7 @@ if grep -F 'event-listener feature "std"' "$diagnostics/wasm-features.txt"; then
 fi
 
 # Build all gallery bins with its atomic/shared-memory configuration. Trunk
-# reuses these artifacts, and only runs wasm-bindgen for the four bins
+# reuses these artifacts, and only runs wasm-bindgen for the five bins
 # exercised by the browser tests.
 # Cargo freshness is separate from sccache hits on rebuilt artifacts.
 cargo build --locked --target wasm32-unknown-unknown --bins --message-format=json-render-diagnostics |
@@ -51,7 +51,7 @@ trap 'exit 143' TERM
 # Keep the actual gallery routes and JS. Trunk needs one main pipeline to
 # suppress its implicit all-bins build; Trunk.toml disables auto-start scripts.
 awk '
-    /data-trunk.*data-bin=/ && !/data-bin="(input|font-fallback-test|queue-test|http-client-test)"/ { next }
+    /data-trunk.*data-bin=/ && !/data-bin="(input|font-fallback-test|queue-test|http-client-test|waker-lifecycle-test)"/ { next }
     /data-bin="input"/ { sub(/ data-type="worker"/, "") }
     { print }
 ' index.html > "$index"

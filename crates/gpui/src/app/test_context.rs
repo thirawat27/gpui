@@ -1,14 +1,13 @@
 use crate::{
     Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AsyncApp, AvailableSpace,
     BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, Decorations, DisplayId,
-    Drawable, Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global, InputEvent,
-    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result, SharedString, Size,
+    Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global, InputEvent, Keystroke,
+    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Platform, PlatformTextSystem, Point, Render, Result, SharedString, Size,
     SystemNotification, SystemNotificationResponse, Task, TestDispatcher, TextSystem,
     VisualContext, Window, WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
     app::GpuiMode,
     platform::{TestPlatform, TestWindow},
-    window::{DrawPhase, ElementArenaScope},
 };
 use anyhow::{anyhow, bail};
 use futures::{Stream, StreamExt, channel::oneshot};
@@ -156,7 +155,7 @@ impl TestAppContext {
 
     /// Creates a new `TestAppContext`. Usually you can rely on `#[gpui::test]` to do this for you.
     pub fn build(dispatcher: TestDispatcher, fn_name: Option<&'static str>) -> Self {
-        let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
+        let foreground_executor = dispatcher.new_session_executor();
         let platform = TestPlatform::new(foreground_executor);
         Self::build_with_platform(dispatcher, fn_name, platform)
     }
@@ -167,7 +166,7 @@ impl TestAppContext {
         fn_name: Option<&'static str>,
         platform_text_system: Arc<dyn PlatformTextSystem>,
     ) -> Self {
-        let foreground_executor = ForegroundExecutor::new(Arc::new(dispatcher.clone()));
+        let foreground_executor = dispatcher.new_session_executor();
         let platform = TestPlatform::with_text_system(foreground_executor, platform_text_system);
         Self::build_with_platform(dispatcher, fn_name, platform)
     }
@@ -570,6 +569,17 @@ impl TestAppContext {
         self.foreground_executor.spawn(f(self.to_async()))
     }
 
+    /// Runs synchronous work on the test thread by default. If the closure must
+    /// wait for another scheduled task, call `cx.executor().allow_blocking_threads()`
+    /// first (native tests only). Enabling parking alone does not move the closure.
+    #[track_caller]
+    pub fn spawn_blocking<R: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> R + Send + 'static,
+    ) -> Task<R> {
+        self.background_executor.spawn_blocking(work)
+    }
+
     /// true if the given global is defined
     pub fn has_global<G: Global>(&self) -> bool {
         let app = self.app.borrow();
@@ -630,10 +640,8 @@ impl TestAppContext {
         self.background_executor.run_until_parked()
     }
 
-    /// simulate_keystrokes takes a space-separated list of keys to type.
-    /// cx.simulate_keystrokes("cmd-shift-p b k s p enter")
-    /// in Zed, this will run backspace on the current editor through the command palette.
-    /// This will also run the background executor until it's parked.
+    /// Types a space-separated sequence of keystrokes, such as `"cmd-k left"`,
+    /// and runs the background executor until it's parked.
     pub fn simulate_keystrokes(&mut self, window: AnyWindowHandle, keystrokes: &str) {
         let os = self.read(|cx| cx.platform_info().os);
         for keystroke in keystrokes
@@ -1067,25 +1075,7 @@ impl VisualTestContext {
     where
         E: Element,
     {
-        self.update(|window, cx| {
-            let arena_scope = ElementArenaScope::enter(&cx.element_arena);
-
-            window.invalidator.set_phase(DrawPhase::Prepaint);
-            let mut element = Drawable::new(f(window, cx));
-            element.layout_as_root(space.into(), window, cx);
-            window.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
-
-            window.invalidator.set_phase(DrawPhase::Paint);
-            let (request_layout_state, prepaint_state) = element.paint(window, cx);
-
-            window.invalidator.set_phase(DrawPhase::None);
-            window.refresh();
-
-            drop(element);
-            arena_scope.exit(&cx.element_arena).clear(cx);
-
-            (request_layout_state, prepaint_state)
-        })
+        self.update(|window, cx| window.draw_element_for_test(origin, space.into(), f, cx))
     }
 
     /// Simulate an event from the platform, e.g. a ScrollEvent
@@ -1348,6 +1338,43 @@ mod tests {
         });
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    async fn spawn_blocking_can_wait_for_test_thread(cx: &mut TestAppContext) {
+        let executor = cx.executor();
+        let caller = std::thread::current().id();
+        executor.allow_blocking_threads();
+        assert_eq!(
+            executor.spawn(async { std::thread::current().id() }).await,
+            caller
+        );
+        let (started, ready) = futures::channel::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker_executor = executor.clone();
+        let task = cx.spawn_blocking(move || {
+            let worker = std::thread::current().id();
+            assert!(!worker_executor.is_main_thread());
+            started.send(worker).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        });
+        executor.forbid_blocking_threads();
+        assert_ne!(ready.await.unwrap(), caller);
+        assert_eq!(
+            cx.spawn_blocking(|| std::thread::current().id()).await,
+            caller
+        );
+        release.send(42).unwrap();
+        assert_eq!(task.await, 42);
+
+        executor.allow_parking();
+        assert_eq!(
+            cx.spawn_blocking(|| std::thread::current().id()).await,
+            caller
+        );
+        executor.forbid_parking();
+    }
+
     #[gpui::test]
     async fn test_context_runs_shutdown(cx: &mut TestAppContext) {
         expect_test_shutdown(cx);
@@ -1365,11 +1392,11 @@ mod tests {
 
     #[gpui::test]
     async fn test_open_with_system_and_register_url_scheme(cx: &mut TestAppContext) {
-        let path = PathBuf::from("/tmp/zed-test-platform");
+        let path = PathBuf::from("/tmp/gpui-test-platform");
         cx.update(|cx| cx.open_with_system(&path));
         assert_eq!(cx.opened_path(), Some(path));
 
-        cx.update(|cx| cx.register_url_scheme("zed-test-platform"))
+        cx.update(|cx| cx.register_url_scheme("gpui-test-platform"))
             .await
             .expect("register_url_scheme should be a no-op in tests");
     }

@@ -34,7 +34,7 @@ jobs:
       matrix:
         include:
           - backend: x11
-            packages: xvfb xauth openbox xdotool xclip
+            packages: xvfb xauth openbox xdotool xclip x11-xkb-utils x11-utils
           - backend: wayland
             packages: sway wtype wl-clipboard
     env:
@@ -91,7 +91,7 @@ jobs:
           cache-after-prepare-key-suffix: ${{ hashFiles('rust-toolchain.toml', '.github/workflows/platform.yml') }}
           prepare: |
             set -eu
-            pkg install -y bash dbus fontconfig git-lite libX11 libxkbcommon mesa-dri openbox pkgconf rustup-init sway vulkan-loader wayland wl-clipboard wtype xclip xdotool xorg-vfbserver
+            pkg install -y bash dbus fontconfig git-lite libX11 libxkbcommon mesa-dri openbox pkgconf rustup-init setxkbmap sway vulkan-loader wayland wl-clipboard wtype xclip xdotool xorg-vfbserver xprop
             rustup-init -y --profile minimal --default-toolchain none --no-modify-path
             "$HOME/.cargo/bin/cargo" --version
           run: |
@@ -154,11 +154,11 @@ jobs:
           tools="$RUNNER_TEMP/gpui-web-tools"
           mkdir -p "$tools"
           cd "$tools"
-          curl --fail --silent --show-error --location --retry 3 --output trunk.tar.gz \
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors --output trunk.tar.gz \
             "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz"
           echo "$TRUNK_SHA256  trunk.tar.gz" | sha256sum --check
           tar -xzf trunk.tar.gz
-          curl --fail --silent --show-error --location --retry 3 --output chrome.zip \
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors --output chrome.zip \
             "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-linux64.zip"
           echo "$CHROME_SHA256  chrome.zip" | sha256sum --check
           unzip -q chrome.zip
@@ -166,6 +166,24 @@ jobs:
           ./chrome-linux64/chrome --version
           echo "$tools" >> "$GITHUB_PATH"
           echo "CHROME_BINARY=$tools/chrome-linux64/chrome" >> "$GITHUB_ENV"
+      # The gallery builds std from source. A fresh rustup install makes even
+      # unchanged rust-src files newer than the cached build, so Cargo rebuilds
+      # std and everything that uses it. Restore timestamps only for an identical
+      # source tree on a disposable runner, never for the checkout.
+      - name: Match rust-src timestamps to the cached gallery build
+        if: runner.environment == 'github-hosted'
+        working-directory: crates/gpui_platform_web/examples/hello_web
+        shell: bash
+        run: |
+          src="$(rustc --print sysroot)/lib/rustlib/src/rust/library"
+          digest=$(tar -C "$src" --sort=name --mtime=@0 -cf - . | sha256sum)
+          stamp=target/rust-src.sha256
+          if [[ -f "$stamp" && "$(<"$stamp")" == "$digest" ]]; then
+            find "$src" -type f -exec touch -r "$stamp" {} +
+          else
+            mkdir -p target
+            echo "$digest" > "$stamp"
+          fi
       - name: Build atomic Wasm and run browser tests
         run: bash .github/scripts/web-browser-smoke.sh
       - name: Upload browser diagnostics

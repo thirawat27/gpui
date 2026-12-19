@@ -1,10 +1,8 @@
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     ffi::c_void,
-    ops::Range,
     ptr::NonNull,
     rc::Rc,
-    sync::Arc,
     time::Instant,
 };
 
@@ -34,14 +32,16 @@ use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
-use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
+use crate::linux::{
+    Globals, ImeInput, Output, PendingActivation, WaylandClientStatePtr, get_window,
+};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
     FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
     PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
-    WindowKind, WindowParams, WindowVisibility,
+    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
+    WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -108,6 +108,7 @@ pub(super) struct WaylandWindowState {
     /// block, popups don't). Children are closed before this window closes.
     children: FxHashMap<ObjectId, bool>,
     pub(super) surface: wl_surface::WlSurface,
+    title: String,
     app_id: Option<String>,
     appearance: WindowAppearance,
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
@@ -656,11 +657,17 @@ impl WaylandWindowState {
                 .set_max_size(max_texture_size, max_texture_size);
         }
 
+        let title = surface_state
+            .toplevel()
+            .and(options.titlebar)
+            .and_then(|titlebar| titlebar.title)
+            .unwrap_or_default();
         Ok(Self {
             surface_state,
             parent,
             children: FxHashMap::default(),
             surface,
+            title: title.to_string(),
             app_id: options.app_id,
             kde_blur: None,
             background_effects: None,
@@ -781,12 +788,6 @@ enum FrameLoop {
 }
 
 pub(crate) struct WaylandWindow(pub(super) WaylandWindowStatePtr);
-pub(crate) enum ImeInput {
-    InsertText(String),
-    SetMarkedText(String, Option<Range<usize>>),
-    UnmarkText,
-    DeleteText,
-}
 
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
@@ -1464,22 +1465,7 @@ impl WaylandWindowStatePtr {
         let mut state = self.state.borrow_mut();
         if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
-            match ime {
-                ImeInput::InsertText(text) => {
-                    input_handler.replace_text_in_range(None, &text);
-                }
-                ImeInput::SetMarkedText(text, new_selected_range) => {
-                    input_handler.replace_and_mark_text_in_range(None, &text, new_selected_range);
-                }
-                ImeInput::UnmarkText => {
-                    input_handler.unmark_text();
-                }
-                ImeInput::DeleteText => {
-                    if let Some(marked) = input_handler.marked_text_range() {
-                        input_handler.replace_text_in_range(Some(marked), "");
-                    }
-                }
-            }
+            ime.dispatch(&mut input_handler);
             self.state.borrow_mut().input_handler = Some(input_handler);
         }
     }
@@ -1715,6 +1701,12 @@ impl rwh::HasDisplayHandle for WaylandWindow {
 }
 
 impl PlatformWindow for WaylandWindow {
+    gpui::if_x11! {
+        fn map_window(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.borrow().bounds
     }
@@ -1923,9 +1915,15 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().hovered
     }
 
+    fn get_title(&self) -> String {
+        self.borrow().title.clone()
+    }
+
     fn set_title(&mut self, title: &str) {
-        if let Some(toplevel) = self.borrow().surface_state.toplevel() {
+        let mut state = self.borrow_mut();
+        if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.set_title(title.to_string());
+            title.clone_into(&mut state.title);
         }
     }
 
@@ -2033,9 +2031,6 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().close = Some(callback);
     }
 
-    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-    }
-
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.callbacks.borrow_mut().appearance_changed = Some(callback);
     }
@@ -2044,11 +2039,11 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
+    fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         let mut state = self.borrow_mut();
         let state = &mut *state;
         let Some(renderer) = &mut state.renderer else {
-            return;
+            return gpui::DrawOutcome::Presented;
         };
 
         if renderer.device_lost() {
@@ -2070,7 +2065,7 @@ impl PlatformWindow for WaylandWindow {
             }
 
             state.redraw_requested = true;
-            return;
+            return gpui::DrawOutcome::Presented;
         }
 
         // Surface state changed during this GPUI tick is included in this presentation.
@@ -2090,13 +2085,14 @@ impl PlatformWindow for WaylandWindow {
         if renderer.needs_redraw() {
             state.redraw_requested = true;
         }
+        gpui::DrawOutcome::Presented
     }
 
     fn schedule_frame(&self) {
         self.0.schedule_frame();
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.borrow()
             .renderer
             .as_ref()

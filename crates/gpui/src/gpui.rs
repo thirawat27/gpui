@@ -122,20 +122,24 @@ pub use action::{MacroActionBuilder, MacroActionData};
 pub use anyhow::Result;
 #[cfg(any(test, feature = "test-support", gpui_leak_detection))]
 pub use app::LeakDetectorSnapshot;
+#[doc(hidden)]
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
+pub use app::SystemWindowTab;
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
+pub use app::SystemWindowTabController;
 #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
 pub use app::VisualTestAppContext;
 pub use app::{
     AnyDrag, AnyEntity, AnyTooltip, AnyWeakEntity, App, Application, ApplicationHandle, AsyncApp,
     AsyncWindowContext, Context, CursorHideMode, Entity, EntityId, ExternalDragPayloadSource,
-    GpuiBorrow, InputPreference, KeystrokeEvent, QuitMode, SHUTDOWN_TIMEOUT,
-    SystemWindowTabController, WeakEntity,
+    GpuiBorrow, InputPreference, KeystrokeEvent, QuitMode, SHUTDOWN_TIMEOUT, WeakEntity,
 };
 #[doc(hidden)]
-pub use app::{AppCell, AppRef, AppRefMut, SystemWindowTab};
+pub use app::{AppCell, AppRef, AppRefMut};
 #[cfg(feature = "bench-support")]
 pub use app::{
-    BenchAppContext, BenchMeasurement, BenchReport, BenchWindowContext, CountingAllocator,
-    MetricReport, bench_platform,
+    BenchAppContext, BenchMeasurement, BenchPlatform, BenchReport, BenchWindowContext,
+    CountingAllocator, MetricReport, bench_platform,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use app::{HeadlessAppContext, TestApp, TestAppContext, TestAppWindow, VisualTestContext};
@@ -167,18 +171,19 @@ pub use elements::{
     Anchored, AnchoredFitMode, AnchoredPositionMode, AnchoredState, Animation, AnimationElement,
     AnimationExt, Canvas, ContainerQuery, Deferred, DeferredScrollToItem, Div, DivFrameState,
     DivInspectorState, DragMoveEvent, ElementClickedState, ElementHoverState, FollowMode,
-    GroupStyle, HoverListenerMode, ImageCacheElement, ImageStyle, Img, ImgLayoutState,
-    InteractiveElement, InteractiveElementState, InteractiveText, Interactivity, ItemSize,
-    LOADING_DELAY, List, ListAlignment, ListHorizontalSizingBehavior, ListMeasuringBehavior,
-    ListOffset, ListPrepaintState, ListScrollEvent, ListSizingBehavior, ListState, ScrollAnchor,
-    ScrollHandle, ScrollStrategy, SpringAnimationElement, Stateful, StatefulInteractiveElement,
-    StyledImage, StyledText, Surface, SurfaceSource, Svg, Text, TextLayout, UniformList,
-    UniformListDecoration, UniformListFrameState, UniformListScrollHandle, UniformListScrollState,
-    anchored, canvas, container_query, deferred, div, image_cache, img, list, svg, uniform_list,
+    HoverListenerMode, ImageCacheElement, ImageStyle, Img, ImgLayoutState, InteractiveElement,
+    InteractiveElementState, InteractiveText, Interactivity, ItemSize, LOADING_DELAY, List,
+    ListAlignment, ListHorizontalSizingBehavior, ListMeasuringBehavior, ListOffset,
+    ListPrepaintState, ListScrollEvent, ListSizingBehavior, ListState, ScrollAnchor, ScrollHandle,
+    ScrollStrategy, SpringAnimationElement, Stateful, StatefulInteractiveElement, StyledImage,
+    StyledText, Surface, SurfaceSource, Svg, Text, TextLayout, UniformList, UniformListDecoration,
+    UniformListFrameState, UniformListScrollHandle, UniformListScrollState, anchored, canvas,
+    container_query, deferred, div, image_cache, img, list, svg, uniform_list,
 };
 pub use executor::{
     BackgroundExecutor, DedicatedBuilder, DedicatedExecutor, FallibleTask, ForegroundExecutor,
-    Instant, Priority, SchedulerLocalExecutor, SendForegroundExecutor, Task, TaskExt, Timer,
+    Instant, Priority, SchedulerLocalExecutor, SendForegroundExecutor, Task, TaskExt,
+    ThreadPriority, Timer,
 };
 pub use focus::{FocusHandle, FocusId, WeakFocusHandle};
 pub use geometry::{
@@ -204,6 +209,19 @@ pub use inspector::InspectorElementId;
 pub use inspector::{Inspector, InspectorElementPath, InspectorRenderer, inspector_reflection};
 #[expect(deprecated)]
 pub use interactive::ScrollWheelEvent;
+
+/// A group identifier and its style refinement.
+#[deprecated(
+    since = "0.4.0",
+    note = "use the group styling methods on elements instead"
+)]
+pub struct GroupStyle {
+    /// The identifier for this group.
+    pub group: SharedString,
+    /// The style applied to the group's children.
+    pub style: Box<StyleRefinement>,
+}
+
 pub use interactive::{
     BackGestureEvent, BackGesturePhase, ClickEvent, ExternalDragPayload, ExternalPaths,
     FileDragPaths, FileDropEvent, GestureEvent, InputEvent, KeyDownEvent, KeyEvent, KeyUpEvent,
@@ -221,6 +239,8 @@ pub use path::{
     FillOptions, FillRule, LineCap, LineJoin, Path, PathBuilder, PathCurve, PathStyle, PathTile,
     StrokeOptions, Transform,
 };
+#[cfg_attr(not(target_os = "macos"), expect(deprecated))]
+pub use platform::ActivationPolicy;
 #[cfg(any(test, feature = "headless-renderer"))]
 pub use platform::PlatformHeadlessRenderer;
 #[cfg(any(test, feature = "test-support"))]
@@ -234,22 +254,23 @@ pub use platform::WindowingModes;
 #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
 pub use platform::layer_shell;
 pub use platform::{
-    A11yCallbacks, ActivationPolicy, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasKey,
+    A11yCallbacks, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasEntry, AtlasKey,
     Autocapitalize, Capslock, ClipboardEntry, ClipboardItem, ClipboardReadError, ClipboardString,
     CursorStyle, CursorStyleIter, Decorations, DisplayChanges, DisplayEvent, DisplayId,
-    DummyKeyboardMapper, FontData, FrameRequestSource, GenericFontFamily, GraphicalEnvironment,
-    HeadlessAtlas, InputHandler, InvalidKeystrokeError, KEYSTROKE_PARSE_EXPECTED_MESSAGE,
-    KeybindingKeystroke, Keystroke, KeystrokeDisplay, MAX_BUTTONS_PER_SIDE, Menu, MenuItem,
-    Modifiers, NoopTextSystem, OperatingSystem, OsAction, OsMenu, PathPromptOptions, Platform,
-    PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInfo, PlatformInputHandler,
-    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem,
-    PlatformWindow, PowerMode, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
-    RunnableMeta, SystemMenuType, SystemNotification, SystemNotificationAction,
-    SystemNotificationResponse, TextInputAction, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, ThermalState, Tiling, TitlebarOptions, UTF16Selection, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowButton, WindowButtonLayout, WindowControls,
-    WindowDecorations, WindowInsets, WindowKind, WindowOptions, WindowParams, WindowVisibility,
-    WindowingRequest, get_gamma_correction_ratios, popup, refresh_interval_from_hz,
+    DrawOutcome, DummyKeyboardMapper, FontData, FrameRequestSource, GenericFontFamily,
+    GraphicalEnvironment, HeadlessAtlas, InputHandler, InvalidKeystrokeError,
+    KEYSTROKE_PARSE_EXPECTED_MESSAGE, KeybindingKeystroke, Keystroke, KeystrokeDisplay,
+    MAX_BUTTONS_PER_SIDE, Menu, MenuCommandState, MenuItem, Modifiers, NoopTextSystem,
+    OperatingSystem, OsAction, OsMenu, PathPromptOptions, Platform, PlatformAtlas, PlatformDisplay,
+    PlatformFrameSignal, PlatformInfo, PlatformInputHandler, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem, PlatformWindow, PowerMode,
+    PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, RunnableMeta, SystemMenuType,
+    SystemNotification, SystemNotificationAction, SystemNotificationResponse, TextInputAction,
+    TextInputConfiguration, TextInputStateChange, TextRenderingMode, ThermalState, Tiling,
+    TitlebarOptions, UTF16Selection, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowButton, WindowButtonLayout, WindowControls, WindowDecorations, WindowInsets, WindowKind,
+    WindowOptions, WindowParams, WindowVisibility, WindowingRequest, get_gamma_correction_ratios,
+    popup, refresh_interval_from_hz,
 };
 #[doc(hidden)]
 pub use platform::{
@@ -305,7 +326,8 @@ pub use styled::{
 };
 pub use subscription::Subscription;
 pub use svg_renderer::{
-    ParsedSvg, RenderSvgParams, SMOOTH_SVG_SCALE_FACTOR, SvgRenderer, SvgSize, SvgTextFont,
+    ParsedSvg, RenderSvgParams, SMOOTH_SVG_SCALE_FACTOR, SvgAlphaMask, SvgRenderer, SvgSize,
+    SvgTextFont,
 };
 pub use taffy::{AvailableSpace, LayoutId};
 pub use text_system::{
@@ -328,12 +350,12 @@ pub use view::{AnyView, AnyWeakView, EmptyView, View};
 #[cfg(debug_assertions)]
 pub use window::DebugBelow;
 pub use window::{
-    A11ySubtreeBuilder, AnyWindowHandle, ArenaClearNeeded, DEFAULT_ADDITIONAL_WINDOW_SIZE,
-    DEFAULT_WINDOW_SIZE, DismissEvent, DispatchEventResult, DispatchPhase, ElementId,
-    FallbackPromptRenderer, FocusOutEvent, Focusable, Hitbox, HitboxBehavior, ManagedView,
-    NativeView, PaintQuad, PendingInputStatus, PendingInputTimeoutStatus, Prompt, PromptHandle,
-    PromptResponse, RenderablePromptHandle, TooltipId, Window, WindowControlArea, WindowHandle,
-    WindowId, fallback_prompt_renderer, fill, outline, quad,
+    A11ySubtreeBuilder, AnyWindowHandle, ArenaClearNeeded, DEFAULT_WINDOW_SIZE, DismissEvent,
+    DispatchEventResult, DispatchPhase, ElementId, FallbackPromptRenderer, FocusOutEvent,
+    Focusable, Hitbox, HitboxBehavior, ManagedView, NativeView, PaintQuad, PendingInputStatus,
+    PendingInputTimeoutStatus, Prompt, PromptHandle, PromptResponse, RenderablePromptHandle,
+    TooltipId, Window, WindowControlArea, WindowHandle, WindowId, fallback_prompt_renderer, fill,
+    outline, quad,
 };
 
 #[cfg(not(target_family = "wasm"))]
@@ -525,10 +547,10 @@ where
 pub struct GpuSpecs {
     /// Whether the GPU is really a fake (like `llvmpipe`) running on the CPU.
     pub is_software_emulated: bool,
-    /// The name of the device, as reported by Vulkan.
+    /// The name of the device used by the renderer.
     pub device_name: String,
-    /// The name of the driver, as reported by Vulkan.
+    /// The driver or graphics backend name.
     pub driver_name: String,
-    /// Further information about the driver, as reported by Vulkan.
+    /// Driver version information, or the OS version for Metal.
     pub driver_info: String,
 }

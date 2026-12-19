@@ -29,6 +29,24 @@ pub trait Styled: Sized {
     /// Returns a reference to the style memory of this element.
     fn style(&mut self) -> &mut StyleRefinement;
 
+    /// Applies a closure or named function to group styles in a builder chain.
+    ///
+    /// ```
+    /// use gpui::{Styled, div, white};
+    ///
+    /// let mut block = div().styled(|s| {
+    ///     s.size_8()
+    ///         .border_1()
+    ///         .border_dashed()
+    ///         .rounded_md()
+    ///         .border_color(white())
+    /// });
+    /// assert_eq!(block.style().border_color, Some(white()));
+    /// ```
+    fn styled(self, apply: impl FnOnce(Self) -> Self) -> Self {
+        apply(self)
+    }
+
     gpui_macros::style_helpers!();
     gpui_macros::visibility_style_methods!();
     gpui_macros::margin_style_methods!();
@@ -743,6 +761,9 @@ pub trait Styled: Sized {
     }
 
     /// Sets the line height of this element and its children.
+    ///
+    /// A fraction such as `relative(1.5)` is inherited as a multiplier, like
+    /// unitless `line-height: 1.5` in CSS. Each child applies it to its own font size.
     fn line_height(mut self, line_height: impl Into<DefiniteLength>) -> Self {
         self.text_style().line_height = Some(line_height.into());
         self

@@ -114,8 +114,23 @@ review subagent instead. Give it the diff range and the PR description, not
 your own conclusions, and ask it for correctness bugs and `AGENTS.md`
 violations.
 
-Present the findings after the rundown, most severe first, and add a
-one-line verdict.
+Compare each finding against the upstream main revision used for the rebase.
+A changed line alone doesn't establish that the PR caused a problem. If you
+can't establish attribution, flag the uncertainty under **Status** instead
+of guessing.
+
+After the rundown, report findings in separate sections, most severe first
+within each:
+
+- **PR findings:** Explain what the PR introduces or makes worse, including
+  any new path to an existing bug. Report only the added impact. If there
+  are none, say so explicitly.
+- **Pre-existing issues:** List relevant problems that already occur on
+  main and are unchanged by the PR. Give the evidence from main and omit
+  this section if empty.
+
+End with a one-line verdict based only on PR findings. Pre-existing issues
+are follow-ups, not reasons to block the PR.
 
 ## 6. Rename the thread
 

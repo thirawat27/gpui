@@ -181,6 +181,14 @@ fn compare(
             saved_to,
         });
     }
+    if expected
+        .as_raw()
+        .iter()
+        .zip(actual.as_raw())
+        .all(|(&a, &b)| a.abs_diff(b) <= tolerance)
+    {
+        return None;
+    }
     let difference = match compare_images(expected, actual, ChannelTolerance(tolerance)) {
         Comparison::DifferentSizes { .. } => unreachable!("the sizes were compared above"),
         Comparison::SameSize(difference) => difference,
@@ -191,9 +199,7 @@ fn compare(
         max_channel_difference,
         image: difference,
     } = difference;
-    if differing_pixels == 0 {
-        return None;
-    }
+    debug_assert_ne!(differing_pixels, 0);
     save(&saved_to, expected, actual, Some(&difference));
     Some(Mismatch {
         name: format!("{name} ({actual_label})"),

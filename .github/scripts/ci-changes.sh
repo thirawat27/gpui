@@ -85,7 +85,13 @@ classify() {
         crates/gpui_platform_web/*) natives; web=true ;;
 
         # Desktop tests also need the Linux display sessions.
-        crates/gpui_platform/tests/native/* | crates/gpui_platform/tests/lifecycle/* | crates/gpui_platform/tests/desktop/*) natives; linux=true ;;
+        # The AppKit binary also compiles the main-thread runner and its setup.
+        crates/gpui_platform/tests/native/runner.rs | crates/gpui_platform/tests/desktop/*)
+            natives
+            linux=true
+            test_crates+=(gpui_platform_macos)
+            ;;
+        crates/gpui_platform/tests/native/* | crates/gpui_platform/tests/lifecycle/*) natives; linux=true ;;
         crates/*/examples/* | crates/*/tests/* | crates/*/benches/*) natives ;;
 
         # Every other crate is shared by all platforms.

@@ -27,7 +27,7 @@ use crate::messages::WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD;
 use crate::wrapper::SafeHwnd;
 use gpui::{
     ForegroundExecutor, PlatformDispatcher, Priority, PriorityQueueReceiver, PriorityQueueSender,
-    RunnableVariant, TimerResolutionGuard,
+    RunnableVariant, ThreadPriority, TimerResolutionGuard,
 };
 
 /// UI-thread consumer of the dispatcher's foreground tasks.
@@ -35,8 +35,6 @@ pub(crate) struct ForegroundQueue {
     receiver: PriorityQueueReceiver<RunnableVariant>,
     dispatcher: Arc<WindowsDispatcher>,
     executor: ForegroundExecutor,
-    #[cfg(test)]
-    pub(crate) after_empty_pop: std::cell::Cell<Option<Box<dyn FnOnce()>>>,
 }
 
 impl ForegroundQueue {
@@ -53,8 +51,6 @@ impl ForegroundQueue {
             executor: ForegroundExecutor::new(dispatcher.clone()),
             dispatcher,
             receiver,
-            #[cfg(test)]
-            after_empty_pop: std::cell::Cell::default(),
         }
     }
 
@@ -65,9 +61,19 @@ impl ForegroundQueue {
     /// Handle one posted wake. Pump native events before reposting so another
     /// wake cannot take priority over the paint and input messages we yielded to.
     pub(crate) fn handle_wake(&self, budget: Duration, pump_events: impl FnOnce()) {
+        self.handle_wake_with_idle_hook(budget, pump_events, || {});
+    }
+
+    pub(crate) fn handle_wake_with_idle_hook(
+        &self,
+        budget: Duration,
+        pump_events: impl FnOnce(),
+        after_empty_pop: impl FnOnce(),
+    ) {
         let start = Instant::now();
+        let mut after_empty_pop = Some(after_empty_pop);
         while start.elapsed() < budget {
-            let Some(runnable) = self.next_runnable() else {
+            let Some(runnable) = self.next_runnable(&mut after_empty_pop) else {
                 return;
             };
             WindowsDispatcher::execute_runnable(runnable);
@@ -80,13 +86,15 @@ impl ForegroundQueue {
         }
     }
 
-    fn next_runnable(&self) -> Option<RunnableVariant> {
+    fn next_runnable(
+        &self,
+        after_empty_pop: &mut Option<impl FnOnce()>,
+    ) -> Option<RunnableVariant> {
         if let Ok(Some(runnable)) = self.receiver.clone().try_pop() {
             return Some(runnable);
         }
 
-        #[cfg(test)]
-        if let Some(enqueue) = self.after_empty_pop.take() {
+        if let Some(enqueue) = after_empty_pop.take() {
             enqueue();
         }
 
@@ -183,9 +191,8 @@ impl PlatformDispatcher for WindowsDispatcher {
 
     fn dispatch(&self, runnable: RunnableVariant, priority: Priority) {
         let priority = match priority {
-            Priority::RealtimeAudio => {
-                panic!("RealtimeAudio priority should use spawn_realtime, not dispatch")
-            }
+            #[allow(deprecated)]
+            Priority::RealtimeAudio => unreachable!("realtime work uses a dedicated thread"),
             Priority::High => TP_CALLBACK_PRIORITY_HIGH,
             Priority::Medium => TP_CALLBACK_PRIORITY_NORMAL,
             Priority::Low => TP_CALLBACK_PRIORITY_LOW,
@@ -218,18 +225,27 @@ impl PlatformDispatcher for WindowsDispatcher {
         self.dispatch_on_threadpool_after(runnable, duration);
     }
 
-    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        std::thread::spawn(move || {
-            // SAFETY: always safe to call
-            let thread_handle = unsafe { GetCurrentThread() };
-
-            // SAFETY: thread_handle is a valid handle to the current thread
-            unsafe { SetThreadPriority(thread_handle, THREAD_PRIORITY_TIME_CRITICAL) }
-                .context("thread priority")
-                .log_err();
-
-            f();
-        });
+    fn spawn_dedicated_thread(
+        &self,
+        name: String,
+        priority: ThreadPriority,
+        body: Box<dyn FnOnce() + Send>,
+    ) -> anyhow::Result<()> {
+        std::thread::Builder::new().name(name).spawn(move || {
+            match priority {
+                ThreadPriority::Normal
+                | ThreadPriority::UserInteractive
+                | ThreadPriority::Utility => {}
+                ThreadPriority::High => {
+                    // SAFETY: The pseudo-handle refers to the calling thread.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) }
+                        .context("thread priority")
+                        .log_err();
+                }
+            }
+            body();
+        })?;
+        Ok(())
     }
 
     fn increase_timer_resolution(&self) -> TimerResolutionGuard {

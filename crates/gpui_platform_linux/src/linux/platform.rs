@@ -46,7 +46,7 @@ pub(crate) const SCROLL_LINES: f32 = 3.0;
 pub(crate) const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
-pub(crate) const KEYRING_LABEL: &str = "zed-github-account";
+const CREDENTIAL_KEY_ATTRIBUTE: &str = "credential-key";
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 const FILE_PICKER_PORTAL_MISSING: &str =
@@ -613,6 +613,10 @@ impl Platform for LinuxPlatform {
         });
     }
 
+    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
+        ActivityGuard::noop()
+    }
+
     #[cfg(not(any(feature = "wayland", feature = "x11")))]
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         Task::ready(Err(anyhow!(
@@ -735,10 +739,6 @@ impl Platform for LinuxPlatform {
 
     fn activate(&self, _ignoring_other_apps: bool) {
         log::info!("activate is not implemented on Linux, ignoring the call")
-    }
-
-    fn hide(&self) {
-        log::info!("hide is not implemented on Linux, ignoring the call")
     }
 
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
@@ -992,10 +992,8 @@ impl Platform for LinuxPlatform {
         Ok(app_path)
     }
 
-    fn path_for_auxiliary_executable(&self, _name: &str) -> Result<PathBuf> {
-        Err(anyhow::Error::msg(
-            "Platform<LinuxPlatform>::path_for_auxiliary_executable is not implemented yet",
-        ))
+    fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
+        gpui_util::sibling_executable(name)
     }
 
     fn set_cursor_style(&self, style: CursorStyle) {
@@ -1014,8 +1012,8 @@ impl Platform for LinuxPlatform {
         self.with_common(|common| common.auto_hide_scrollbars)
     }
 
-    fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
-        let url = url.to_string();
+    fn write_credentials(&self, key: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
+        let key = key.to_string();
         let username = username.to_string();
         let password = password.to_vec();
         let executor = self.foreground_executor().background_executor();
@@ -1024,8 +1022,8 @@ impl Platform for LinuxPlatform {
             keyring.unlock().await?;
             keyring
                 .create_item(
-                    KEYRING_LABEL,
-                    &vec![("url", &url), ("username", &username)],
+                    &key,
+                    &[(CREDENTIAL_KEY_ATTRIBUTE, &key), ("username", &username)],
                     password,
                     true,
                 )
@@ -1034,49 +1032,41 @@ impl Platform for LinuxPlatform {
         })
     }
 
-    fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
-        let url = url.to_string();
+    fn read_credentials(&self, key: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+        let key = key.to_string();
         let executor = self.foreground_executor().background_executor();
         executor.spawn(async move {
             let keyring = oo7::Keyring::new().await?;
             keyring.unlock().await?;
 
-            let items = keyring.search_items(&vec![("url", &url)]).await?;
-
-            for item in items.into_iter() {
-                if item.label().await.is_ok_and(|label| label == KEYRING_LABEL) {
-                    let attributes = item.attributes().await?;
-                    let username = attributes
-                        .get("username")
-                        .context("Cannot find username in stored credentials")?;
-                    item.unlock().await?;
-                    let secret = item.secret().await?;
-
-                    // we lose the zeroizing capabilities at this boundary,
-                    // a current limitation GPUI's credentials api
-                    return Ok(Some((username.to_string(), secret.to_vec())));
-                } else {
-                    continue;
-                }
-            }
-            Ok(None)
+            let items = keyring
+                .search_items(&[(CREDENTIAL_KEY_ATTRIBUTE, &key)])
+                .await?;
+            let Some(item) = items.first() else {
+                return Ok(None);
+            };
+            let attributes = item.attributes().await?;
+            let username = attributes
+                .get("username")
+                .context("Cannot find username in stored credentials")?;
+            item.unlock().await?;
+            let secret = item.secret().await?;
+            Ok(Some((username.to_string(), secret.to_vec())))
         })
     }
 
-    fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
-        let url = url.to_string();
+    fn delete_credentials(&self, key: &str) -> Task<Result<()>> {
+        let key = key.to_string();
         let executor = self.foreground_executor().background_executor();
         executor.spawn(async move {
             let keyring = oo7::Keyring::new().await?;
             keyring.unlock().await?;
 
-            let items = keyring.search_items(&vec![("url", &url)]).await?;
-
-            for item in items.into_iter() {
-                if item.label().await.is_ok_and(|label| label == KEYRING_LABEL) {
-                    item.delete().await?;
-                    return Ok(());
-                }
+            let items = keyring
+                .search_items(&[(CREDENTIAL_KEY_ATTRIBUTE, &key)])
+                .await?;
+            if let Some(item) = items.first() {
+                item.delete().await?;
             }
 
             Ok(())
@@ -1273,6 +1263,14 @@ pub(super) fn get_xkb_compose_state(cx: &xkb::Context) -> Option<xkb::compose::S
         }
     }
     state
+}
+
+#[cfg(any(feature = "x11", feature = "wayland"))]
+pub(super) fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
+    item.entries().iter().find_map(|entry| match entry {
+        gpui::ClipboardEntry::Image(image) => Some(image),
+        gpui::ClipboardEntry::String(_) | gpui::ClipboardEntry::ExternalPaths(_) => None,
+    })
 }
 
 #[cfg(feature = "wayland")]
@@ -1972,6 +1970,9 @@ mod tests {
     }
 }
 
+#[cfg(all(test, any(feature = "x11", feature = "wayland")))]
+mod display_tests;
+
 #[cfg(test)]
 mod display_mode_tests {
     use std::{cell::Cell, process::Command};
@@ -2108,27 +2109,31 @@ mod display_mode_tests {
 
     type Scenario = fn(&mut AsyncApp) -> futures::future::LocalBoxFuture<'_, ()>;
 
+    pub(super) fn run_app(platform: Rc<LinuxPlatform>, scenario: Scenario) {
+        let completed = Rc::new(Cell::new(false));
+        Application::with_platform(platform)
+            .with_quit_mode(QuitMode::Explicit)
+            .run({
+                let completed = completed.clone();
+                move |cx| {
+                    cx.spawn(async move |cx| {
+                        scenario(cx).await;
+                        completed.set(true);
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                }
+            });
+        assert!(completed.get(), "scenario did not complete");
+    }
+
     /// Runs `scenario` on a headless platform in a child process, where `WAYLAND_DISPLAY` names a
     /// socket that doesn't exist.
     fn run_scenario(name: &str, modes: WindowingModes, scenario: Scenario) {
         if std::env::var(SCENARIO_ENV).as_deref() == Ok(name) {
             let platform = Rc::new(LinuxPlatform::new(modes));
             platform.set_initial_windowing(WindowingRequest::Headless);
-            let completed = Rc::new(Cell::new(false));
-            Application::with_platform(platform)
-                .with_quit_mode(QuitMode::Explicit)
-                .run({
-                    let completed = completed.clone();
-                    move |cx| {
-                        cx.spawn(async move |cx| {
-                            scenario(cx).await;
-                            completed.set(true);
-                            cx.update(|cx| cx.quit());
-                        })
-                        .detach();
-                    }
-                });
-            assert!(completed.get(), "scenario did not complete");
+            run_app(platform, scenario);
             return;
         }
 

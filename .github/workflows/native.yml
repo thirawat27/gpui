@@ -113,11 +113,12 @@ jobs:
       - *install_nextest
       - *test_packages
       - *workspace_tests
-      - name: Test isolated clipboard round trips
+      - name: Test clipboard round trips on the disposable Windows desktop
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
         env:
           GPUI_LEAK_DETECTION: *leak_detection
           GPUI_TEST_RUNNER: ${{ runner.environment }}
-        run: 'cargo test --locked -p gpui_platform --features test-support --test native clipboard::'
+        run: cargo test --locked -p gpui_platform_windows --lib isolated_clipboard_round_trips -- --ignored
       - *cache_stats
 
   windows_tests:

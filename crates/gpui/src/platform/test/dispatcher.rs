@@ -1,13 +1,6 @@
-use crate::{PlatformDispatcher, Priority, RunnableVariant};
-use gpui_scheduler::Instant;
-use gpui_scheduler::{Clock, Scheduler, SessionId, TestScheduler, TestSchedulerConfig, Yield};
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use crate::ForegroundExecutor;
+use gpui_scheduler::{SessionId, TestScheduler, TestSchedulerConfig, Yield};
+use std::{sync::Arc, time::Duration};
 
 /// TestDispatcher provides deterministic async execution for tests.
 ///
@@ -17,7 +10,6 @@ use std::{
 pub struct TestDispatcher {
     session_id: SessionId,
     scheduler: Arc<TestScheduler>,
-    num_cpus_override: Arc<AtomicUsize>,
 }
 
 impl TestDispatcher {
@@ -37,7 +29,6 @@ impl TestDispatcher {
         TestDispatcher {
             session_id: scheduler.allocate_session_id(),
             scheduler,
-            num_cpus_override: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -47,6 +38,19 @@ impl TestDispatcher {
 
     pub fn session_id(&self) -> SessionId {
         self.session_id
+    }
+
+    /// Bind an executor to this session.
+    pub fn foreground_executor(&self) -> ForegroundExecutor {
+        ForegroundExecutor::for_session(self.scheduler.clone(), self.session_id)
+    }
+
+    /// Create an independent foreground session on the same scheduler.
+    pub fn new_session_executor(&self) -> ForegroundExecutor {
+        ForegroundExecutor::for_session(
+            self.scheduler.clone(),
+            self.scheduler.allocate_session_id(),
+        )
     }
 
     pub fn drain_tasks(&self) {
@@ -88,61 +92,17 @@ impl TestDispatcher {
     /// Override the value returned by `BackgroundExecutor::num_cpus()` in tests.
     /// A value of 0 means no override (the default of 4 is used).
     pub fn set_num_cpus(&self, count: usize) {
-        self.num_cpus_override.store(count, Ordering::SeqCst);
+        self.scheduler.set_num_cpus(count);
     }
 
     /// Returns the overridden CPU count, or `None` if no override is set.
     pub fn num_cpus_override(&self) -> Option<usize> {
-        match self.num_cpus_override.load(Ordering::SeqCst) {
-            0 => None,
-            n => Some(n),
-        }
+        self.scheduler.num_cpus_override()
     }
 }
 
 impl Clone for TestDispatcher {
     fn clone(&self) -> Self {
-        let session_id = self.scheduler.allocate_session_id();
-        Self {
-            session_id,
-            scheduler: self.scheduler.clone(),
-            num_cpus_override: self.num_cpus_override.clone(),
-        }
-    }
-}
-
-impl PlatformDispatcher for TestDispatcher {
-    fn is_main_thread(&self) -> bool {
-        self.scheduler.is_main_thread()
-    }
-
-    fn now(&self) -> Instant {
-        self.scheduler.clock().now()
-    }
-
-    fn dispatch(&self, runnable: RunnableVariant, priority: Priority) {
-        self.scheduler
-            .schedule_background_with_priority(runnable, priority);
-    }
-
-    fn dispatch_on_main_thread(&self, runnable: RunnableVariant, _priority: Priority) {
-        self.scheduler.schedule_local(self.session_id, runnable);
-    }
-
-    fn dispatch_after(&self, _duration: Duration, _runnable: RunnableVariant) {
-        panic!(
-            "dispatch_after should not be called in tests. \
-            Use BackgroundExecutor::timer() which uses the scheduler's native timer."
-        );
-    }
-
-    fn as_test(&self) -> Option<&TestDispatcher> {
-        Some(self)
-    }
-
-    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        std::thread::spawn(move || {
-            f();
-        });
+        Self::from_scheduler(self.scheduler.clone())
     }
 }

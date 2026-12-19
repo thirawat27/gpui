@@ -113,6 +113,28 @@ try {
     assert.deepEqual(errors, [], JSON.stringify(errors));
     assert.equal(result.result.value.items, 128 * 4096);
     console.log("PASS: main-thread/worker queue contention", result.result.value);
+
+    const lifecycle = await call("Runtime.evaluate", {
+        awaitPromise: true, returnByValue: true, includeCommandLineAPI: true,
+        expression: `(async () => {
+            const listeners = getEventListeners;
+            const count = () => {
+                const { pagehide = [], pageshow = [] } = listeners(window);
+                return pagehide.length + pageshow.length;
+            };
+            const before = count();
+            await import("/test_waker_lifecycle.js");
+            const state = window.wakerLifecycleTest;
+            if (state?.error) throw new Error(state.error);
+            if (!state?.result) throw new Error("Lifecycle test did not complete");
+            if (count() !== before) throw new Error("Disposed dispatcher retained lifecycle listeners");
+            return { ...state.result, maximumPending: state.maximumPending };
+        })()`,
+    });
+    assert.equal(lifecycle.exceptionDetails, undefined, JSON.stringify(lifecycle.exceptionDetails));
+    assert.deepEqual(errors, [], JSON.stringify(errors));
+    assert.deepEqual(lifecycle.result.value, { delivered: 256, pending: 1, maximumPending: 1 });
+    console.log("PASS: foreground waker disposal and document lifecycle", lifecycle.result.value);
 } finally {
     socket?.close();
     browser.kill();

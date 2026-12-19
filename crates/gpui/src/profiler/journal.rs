@@ -307,6 +307,13 @@ pub enum ForegroundJournalEntry {
         /// When the nested frame request was deferred.
         at: Instant,
     },
+    /// A built scene's presentation was deferred by the platform until a later tick.
+    PresentationDeferred {
+        /// The window whose presentation was deferred.
+        window_id: WindowId,
+        /// When presentation was deferred.
+        at: Instant,
+    },
     /// One or more logical entries were unavailable at this point in the
     /// stream. Consumers must not infer interval boundaries across this gap.
     Discontinuity {
@@ -1020,9 +1027,8 @@ pub(crate) fn frame_sample_is_valid(id: WindowId, start: Instant) -> bool {
 // WindowProfiler are bare begin/end call pairs rather than uses of this
 // guard. A caught unwind between a pair leaves `turn_depth` (and potentially
 // the runnable counter) permanently unbalanced, which silently disables
-// idle boundaries for the rest of the process. Zed aborts on panics so
-// this is latent today, but gpui-as-a-library callers may catch unwinds;
-// route all bracketing through this guard.
+// idle boundaries for the rest of the process. Route all bracketing
+// through this guard.
 pub(crate) struct ForegroundTurnGuard;
 
 impl Drop for ForegroundTurnGuard {
@@ -1093,6 +1099,12 @@ pub(crate) fn record_platform_signal(signal: PlatformSignal) {
 pub(crate) fn record_reentrant_frame_skipped(window_id: WindowId, at: Instant) {
     with_journal(|journal| {
         journal.record_marker(ForegroundJournalEntry::ReentrantFrameSkipped { window_id, at });
+    });
+}
+
+pub(crate) fn record_presentation_deferred(window_id: WindowId, at: Instant) {
+    with_journal(|journal| {
+        journal.record_marker(ForegroundJournalEntry::PresentationDeferred { window_id, at });
     });
 }
 
@@ -1498,7 +1510,8 @@ impl IntervalSealer {
                 // dirty timing, but the sealer has no use for them.
                 ForegroundJournalEntry::FrameState(_)
                 | ForegroundJournalEntry::PlatformSignal(_)
-                | ForegroundJournalEntry::ReentrantFrameSkipped { .. } => {}
+                | ForegroundJournalEntry::ReentrantFrameSkipped { .. }
+                | ForegroundJournalEntry::PresentationDeferred { .. } => {}
                 ForegroundJournalEntry::Discontinuity { lost } => self.note_lost(lost),
             }
         }
@@ -2901,7 +2914,8 @@ mod tests {
                 }
                 ForegroundJournalEntry::FrameState(_)
                 | ForegroundJournalEntry::PlatformSignal(_)
-                | ForegroundJournalEntry::ReentrantFrameSkipped { .. } => {}
+                | ForegroundJournalEntry::ReentrantFrameSkipped { .. }
+                | ForegroundJournalEntry::PresentationDeferred { .. } => {}
                 ForegroundJournalEntry::Discontinuity { lost } => {
                     dropped_events += lost;
                     journal_discontinuous = true;

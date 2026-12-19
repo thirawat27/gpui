@@ -2,8 +2,9 @@
 name: merge
 description: >-
   Land a GPUI change on main: rebase onto the latest upstream main, verify
-  locally, open or update the pull request, and watch CI until it passes,
-  fixing failures the change caused. Invoke only when the user has explicitly asked to merge or land the
+  locally, open or update the pull request, and watch CI, fixing failures
+  the change caused. For maintainers, queue the green PR and watch it
+  through merge. Invoke only when the user has explicitly asked to merge or land the
   change (Merge Change, /merge, or equivalent wording), not for review,
   preparation, getting checks to pass, or installing this skill.
 disable-model-invocation: true
@@ -18,12 +19,9 @@ asking for permission again. Stop and report instead of guessing whenever a
 step below says to stop.
 
 The upstream repository is `zed-industries/gpui`. Changes reach `main` only
-through a pull request that a maintainer adds to GitHub's merge queue. This
-skill gets the pull request ready and its CI green; it never queues or merges
-the PR itself. The user may be a maintainer
-working in the upstream repository or an outside contributor working from a
-fork. Pass `--repo zed-industries/gpui` to every `gh` command that acts on the
-pull request or the repository, because `gh` may otherwise default to a fork.
+through GitHub's merge queue. Use the upstream permissions in step 2, not
+the push remote, to decide who can queue. Pass `--repo zed-industries/gpui`
+to `gh pr` and `gh run` commands because `gh` may otherwise default to a fork.
 
 ## 1. Check the tools
 
@@ -111,7 +109,9 @@ change didn't cause with evidence.
 
 ## 6. Write the pull request
 
-Follow `CONTRIBUTING.md` and `.github/pull_request_template.md`.
+Follow `CONTRIBUTING.md` and use the Summary and Testing sections of
+`.github/pull_request_template.md`. Omit the Self-review heading and
+checklist when creating or updating the PR description.
 
 - **Title:** follow "Pull request titles" in `CONTRIBUTING.md`: prefix with the
   crate or directory the change centers on (`ci:` for `.github/`), or no prefix
@@ -126,8 +126,6 @@ Follow `CONTRIBUTING.md` and `.github/pull_request_template.md`.
   backends they ran on, and any gaps. For visual changes, include screenshots
   or a video if available. Otherwise, ask the user to attach them to the PR
   and continue without waiting for a reply.
-- **Self-review:** tick a box only after the user has confirmed it. Leave it
-  unticked otherwise.
 - If the user isn't a GPUI maintainer, confirm the CLA is signed and that
   feature or public API work has maintainer agreement in an issue or
   discussion. Stop if either is missing.
@@ -152,12 +150,13 @@ The required check is `tests_pass`, the aggregate job in
 `.github/workflows/run_tests.yml`. If the repository's rulesets now name other
 required checks, watch those too.
 
-- Watch all checks on the PR's current head commit with
+- Record the SHA you pushed. Confirm the PR's `headRefOid` matches it and
+  watch all checks with
   `gh pr checks <number> --repo zed-industries/gpui --watch`, then read the
   required ones with `--required` once the watch ends. Right after a push,
   `tests_pass` doesn't exist yet because it runs last, so `--required --watch`
-  exits at once with "no required checks reported". Treat that as pending,
-  not as success.
+  exits at once with "no required checks reported". Keep watching until
+  the required checks appear and finish.
 - Only a successful run on the current head counts. Pending, missing, skipped,
   cancelled or unverifiable checks never count as success.
 - CI on a first-time contributor's PR may wait for a maintainer to approve the
@@ -167,9 +166,47 @@ required checks, watch those too.
   change caused the failure, fix it, verify locally, push, and watch again. If
   it didn't, or you can't fix it, stop and report the failing run's URL.
 
-## 9. Report
+## 9. Queue and watch (maintainers only)
 
-Report the PR URL, the state of its required checks on the current head, the
-checks you ran locally, and any testing gaps. Say that the PR is ready for a
-maintainer to add to the merge queue. Don't add it to the queue or merge it
-yourself, and leave the pushed branch in place.
+After CI passes, proceed only with `maintain` or `admin` on upstream.
+Otherwise skip to step 10. Read the PR before enqueueing and use the same
+query to watch it:
+
+```sh
+gh api graphql -F number=<number> -f query='
+  query($number: Int!) {
+    repository(owner: "zed-industries", name: "gpui") {
+      pullRequest(number: $number) {
+        id baseRefName headRefOid state mergedAt mergeCommit { oid }
+        mergeQueueEntry { position state }
+      }
+    }
+  }'
+```
+
+Stop if the base isn't `main` or the head differs from the SHA that passed
+CI. For an open PR without a queue entry, enqueue once using the PR's node
+ID and that tested SHA. Never bypass the queue or merge directly.
+
+```sh
+gh api graphql -f id=<pr-node-id> -f sha=<tested-sha> -f query='
+  mutation($id: ID!, $sha: GitObjectID!) {
+    enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $sha}) {
+      mergeQueueEntry { position state }
+    }
+  }'
+```
+
+Watch an existing or newly created entry until GitHub reports the PR
+`MERGED`. Poll every 30 seconds while queued, including during merge-group
+CI. Enqueueing is not success. If enqueueing fails, the PR closes unmerged,
+or it leaves the queue without merging, inspect the PR timeline and
+merge-group checks. Report the blocker and relevant links instead of
+retrying blindly.
+
+## 10. Report
+
+Include the PR URL, required checks on the tested head, local checks and
+testing gaps. For non-maintainers, say the green PR is ready for a maintainer
+to queue. For maintainers, confirm the merge into `main` with the merge
+commit and time only after observing `MERGED`. Leave the pushed branch in place.
