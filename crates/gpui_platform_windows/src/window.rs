@@ -693,7 +693,8 @@ impl WindowsWindowInner {
                         this.state.restore.set(Some(Restore::Maximized(frame)));
                         this.state.place_maximized(display.handle).log_err();
                     } else {
-                        this.state.place_frame(frame.bounds, SWP_FRAMECHANGED);
+                        this.state
+                            .place_frame(frame.bounds_on_a_display(display), SWP_FRAMECHANGED);
                     }
                 } else {
                     let frame = this.state.restore_frame();
@@ -2053,6 +2054,20 @@ impl RestoreFrame {
 
     fn logical(self) -> Bounds<Pixels> {
         self.bounds.to_pixels(self.scale_factor())
+    }
+
+    /// The saved bounds, unless the displays changed and none of them shows any
+    /// part of the frame. Then the window keeps its logical size, up to the work
+    /// area of `current`, and is centered there.
+    fn bounds_on_a_display(self, current: WindowsDisplay) -> Bounds<DevicePixels> {
+        // SAFETY: The rectangle is valid for this call.
+        let monitor = unsafe { MonitorFromRect(&screen_rect(self.bounds), MONITOR_DEFAULTTONULL) };
+        if !monitor.is_invalid() {
+            return self.bounds;
+        }
+        let work_area = current.visible_bounds();
+        let size = self.logical().size.min(&work_area.size);
+        Bounds::centered_at(work_area.center(), size).to_device_pixels(current.scale_factor())
     }
 }
 
@@ -4115,6 +4130,93 @@ mod tests {
         assert_eq!(fullscreen, (monitor.size, monitor, monitor));
         assert_eq!(restored, before);
         assert_eq!(notifications, [monitor, requested]);
+        Ok(())
+    }
+
+    /// Moves the window's frame to `frame`, enters and leaves fullscreen, and
+    /// returns the frame before and after with the display's work area.
+    ///
+    /// Moving the window off every display stands in for disconnecting the
+    /// monitor it was on: either way its saved frame is on no display.
+    fn leave_fullscreen_with_frame(
+        frame: impl FnOnce(Bounds<DevicePixels>) -> Bounds<DevicePixels> + 'static,
+    ) -> anyhow::Result<[Bounds<DevicePixels>; 3]> {
+        use gpui::PlatformDisplay as _;
+
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let display = inner.state.display.get();
+                let requested = frame(display.physical_bounds());
+                update_and_wait(cx, |window| {
+                    window.set_bounds(requested.to_pixels(window.scale_factor()), None)
+                })
+                .await;
+                let before = inner.state.frame.get();
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                assert_eq!(inner.state.frame.get(), display.physical_bounds());
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                let work_area = display
+                    .visible_bounds()
+                    .to_device_pixels(display.scale_factor());
+                [before, inner.state.frame.get(), work_area]
+            },
+        )
+    }
+
+    /// Beyond any desktop, but within the 16-bit range Windows clamps to.
+    const OFF_EVERY_DISPLAY: gpui::Point<DevicePixels> =
+        point(DevicePixels(30_000), DevicePixels(200));
+
+    #[test]
+    fn leaving_fullscreen_centers_a_frame_on_no_display_on_the_current_one() -> anyhow::Result<()> {
+        let requested = Bounds::new(
+            OFF_EVERY_DISPLAY,
+            size(DevicePixels(640), DevicePixels(480)),
+        );
+        let [before, after, work_area] = leave_fullscreen_with_frame(move |_| requested)?;
+        assert_eq!(before, requested);
+        assert_eq!(after.size, requested.size);
+        let offset = after.center() - work_area.center();
+        // Halving and converting to logical pixels can each round by a pixel.
+        assert!(
+            offset.x.0.abs() <= 1 && offset.y.0.abs() <= 1,
+            "{after:?} isn't centered in {work_area:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn leaving_fullscreen_fits_an_oversized_frame_on_no_display_in_the_work_area()
+    -> anyhow::Result<()> {
+        let [before, after, work_area] = leave_fullscreen_with_frame(|display| {
+            Bounds::new(
+                OFF_EVERY_DISPLAY,
+                size(display.size.width, DevicePixels(display.size.height.0 * 2)),
+            )
+        })?;
+        assert!(before.size.height > work_area.size.height);
+        assert_eq!(after, work_area);
+        Ok(())
+    }
+
+    #[test]
+    fn leaving_fullscreen_keeps_a_frame_that_is_partly_on_a_display() -> anyhow::Result<()> {
+        let [before, after, _] = leave_fullscreen_with_frame(|display| {
+            // Only the frame's top 50 pixels are on the display.
+            Bounds::new(
+                point(
+                    display.left() + DevicePixels(100),
+                    display.bottom() - DevicePixels(50),
+                ),
+                size(DevicePixels(640), DevicePixels(480)),
+            )
+        })?;
+        assert_eq!(after, before);
         Ok(())
     }
 
