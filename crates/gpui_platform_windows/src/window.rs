@@ -844,7 +844,7 @@ impl WindowResources {
             // Keeps the state the window was created in, while
             // `SW_SHOWNOACTIVATE` would restore a maximized window.
             SW_SHOWNA
-        } else if this.state.is_maximized()  {
+        } else if this.state.is_maximized() {
             // For a process's first `SW_SHOW`, Windows uses the launcher's show
             // command instead. Explorer passes `SW_SHOWNORMAL`, which would
             // restore the window.
