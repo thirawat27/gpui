@@ -243,10 +243,10 @@ fn drag_with_files_is_accepted_until_it_ends() -> anyhow::Result<()> {
             let global = drop_files_global(&FileDragPaths::new([(path, false)])).unwrap();
             let format = FORMATETC {
                 cfFormat: CF_HDROP.0,
-                ptd: std::ptr::null_mut(),
                 dwAspect: DVASPECT_CONTENT.0,
                 lindex: -1,
                 tymed: TYMED_HGLOBAL.0 as _,
+                ..Default::default()
             };
             let medium = STGMEDIUM {
                 tymed: TYMED_HGLOBAL.0 as _,
