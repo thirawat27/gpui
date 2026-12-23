@@ -1,17 +1,26 @@
+use super::super::{WindowsDragDropHandler, drop_files_global};
 use super::{inspect_window_on, with_custom_title_bar};
 use crate::WindowsPlatform;
 use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{
-    App, Bounds, DispatchEventResult, InputHandler, MouseButton, Pixels, PlatformInput,
-    PlatformInputHandler, Point, ScrollDelta, ScrollSource, UTF16Selection, Window, WindowBounds,
-    point, px,
+    App, Bounds, DispatchEventResult, FileDragPaths, FileDropEvent, InputHandler, MouseButton,
+    Pixels, PlatformInput, PlatformInputHandler, Point, ScrollDelta, ScrollSource, UTF16Selection,
+    Window, WindowBounds, point, px,
 };
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{cell::RefCell, ops::Range, path::PathBuf, rc::Rc};
 use windows::Win32::{
-    Foundation::{LPARAM, POINT, WPARAM},
+    Foundation::{LPARAM, POINT, POINTL, WPARAM},
     Graphics::Gdi::ClientToScreen,
+    System::{
+        Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL},
+        Ole::{
+            CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget,
+        },
+        SystemServices::MODIFIERKEYS_FLAGS,
+    },
     UI::{
         Input::KeyboardAndMouse::{GetCapture, VK_F8},
+        Shell::SHCreateDataObject,
         WindowsAndMessaging::*,
     },
 };
@@ -163,6 +172,106 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
         },
     )?;
     assert_eq!(text.as_deref(), Some("é"));
+    Ok(())
+}
+
+/// Drops `data_object` on a window, then drags it in and out again. Returns the effects of
+/// entering, moving and dropping, and the events the window got.
+fn drag_and_drop(
+    data_object: impl FnOnce() -> IDataObject + 'static,
+) -> anyhow::Result<([DROPEFFECT; 3], Vec<FileDropEvent>)> {
+    with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let events = events.clone();
+            move |event| {
+                if let PlatformInput::FileDrop(event) = event {
+                    events.borrow_mut().push(event);
+                }
+                DispatchEventResult {
+                    propagate: false,
+                    default_prevented: false,
+                }
+            }
+        })));
+        let data_object = data_object();
+        let target: IDropTarget = WindowsDragDropHandler::new(inner).into();
+        let keys = MODIFIERKEYS_FLAGS(0);
+        let position = POINTL { x: 64, y: 80 };
+        // OLE passes in the effects that the drag source allows.
+        let mut effects = [DROPEFFECT_COPY | DROPEFFECT_MOVE; 3];
+        // SAFETY: The data object, the target and `effects` outlive the calls, which are made on
+        // the thread that owns the live test HWND.
+        unsafe {
+            target
+                .DragEnter(&data_object, keys, position, &mut effects[0])
+                .unwrap();
+            target.DragOver(keys, position, &mut effects[1]).unwrap();
+            target
+                .Drop(&data_object, keys, position, &mut effects[2])
+                .unwrap();
+            target
+                .DragEnter(&data_object, keys, position, &mut { DROPEFFECT_COPY })
+                .unwrap();
+            target.DragLeave().unwrap();
+        }
+        (effects, events.take())
+    })
+}
+
+fn empty_data_object() -> IDataObject {
+    // SAFETY: No item list is passed in. The test's thread has initialized OLE.
+    unsafe { SHCreateDataObject(None, None, None::<&IDataObject>).unwrap() }
+}
+
+#[test]
+fn drag_without_files_is_refused_until_it_ends() -> anyhow::Result<()> {
+    let (effects, events) = drag_and_drop(empty_data_object)?;
+    assert_eq!(effects, [DROPEFFECT_NONE; 3]);
+    assert!(events.is_empty(), "{events:?}");
+    Ok(())
+}
+
+#[test]
+fn drag_with_files_is_accepted_until_it_ends() -> anyhow::Result<()> {
+    let path = PathBuf::from(r"C:\Temp\file.txt");
+    let (effects, events) = drag_and_drop({
+        let path = path.clone();
+        move || {
+            let data_object = empty_data_object();
+            let global = drop_files_global(&FileDragPaths::new([(path, false)])).unwrap();
+            let format = FORMATETC {
+                cfFormat: CF_HDROP.0,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as _,
+            };
+            let medium = STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as _,
+                u: STGMEDIUM_0 { hGlobal: *global },
+                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+            };
+            // SAFETY: `format` and `medium` outlive the call and describe `global`. The data
+            // object owns `global` once the call succeeds, so it is forgotten here.
+            unsafe { data_object.SetData(&format, &medium, true).unwrap() };
+            std::mem::forget(global);
+            data_object
+        }
+    })?;
+    assert_eq!(effects, [DROPEFFECT_COPY; 3]);
+    let [
+        FileDropEvent::Entered { paths, .. },
+        FileDropEvent::Pending { .. },
+        FileDropEvent::Submit { .. },
+        FileDropEvent::Entered { .. },
+        FileDropEvent::Exited,
+    ] = events.as_slice()
+    else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_eq!(paths.paths(), [path]);
     Ok(())
 }
 
