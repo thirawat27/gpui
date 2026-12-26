@@ -4378,7 +4378,7 @@ impl Window {
                 } else {
                     tooltip_bounds.origin.x = cmp::max(
                         Pixels::ZERO,
-                        tooltip_bounds.origin.x - tooltip_bounds.right() - window_bounds.right(),
+                        window_bounds.right() - tooltip_bounds.size.width,
                     );
                 }
             }
@@ -4390,7 +4390,7 @@ impl Window {
                 } else {
                     tooltip_bounds.origin.y = cmp::max(
                         Pixels::ZERO,
-                        tooltip_bounds.origin.y - tooltip_bounds.bottom() - window_bounds.bottom(),
+                        window_bounds.bottom() - tooltip_bounds.size.height,
                     );
                 }
             }
@@ -13413,6 +13413,48 @@ mod tests {
             cx.update(|window, _| window.rendered_frame.scene.quads.len()),
             1
         );
+    }
+
+    #[gpui::test]
+    fn tooltip_that_fits_on_neither_side_of_the_pointer_stays_against_the_far_edge(
+        cx: &mut TestAppContext,
+    ) {
+        for (tooltip_size, expected_origin) in [
+            // Fits after the pointer.
+            (size(px(100.), px(100.)), point(px(251.), px(151.))),
+            // Fits in the window, but on neither side of the pointer.
+            (size(px(400.), px(300.)), point(px(200.), px(100.))),
+            // Larger than the window.
+            (size(px(700.), px(500.)), point(px(0.), px(0.))),
+        ] {
+            let (_, mut cx) = cx.add_window_view(|_, _| {
+                FnView(Box::new(move |_, _| {
+                    div()
+                        .id("hover-target")
+                        .size_full()
+                        .tooltip(move |_, cx| {
+                            fn_view(cx, move |_, _| {
+                                div()
+                                    .w(tooltip_size.width)
+                                    .h(tooltip_size.height)
+                                    .into_any_element()
+                            })
+                            .into()
+                        })
+                        .into_any_element()
+                }))
+            });
+            cx.simulate_resize(size(px(600.), px(400.)));
+            cx.run_until_parked();
+            cx.simulate_mouse_move(point(px(250.), px(150.)), None, crate::Modifiers::default());
+            cx.advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            cx.run_frame();
+            assert_eq!(
+                cx.update(|window, _| window.tooltip_bounds.as_ref().unwrap().bounds),
+                Bounds::new(expected_origin, tooltip_size)
+            );
+        }
     }
 }
 
