@@ -894,7 +894,9 @@ impl StateInner {
         cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
         let start_y = cursor.start().height + scroll_top.offset_in_item;
         cursor.seek_forward(&Height(start_y + height), Bias::Left);
-        scroll_top.item_ix..cursor.start().count + 1
+        // The viewport can end past the last item, which leaves the cursor on no item.
+        let end = cursor.start().count + usize::from(cursor.item().is_some());
+        scroll_top.item_ix..end
     }
 
     fn scroll(
@@ -2190,6 +2192,44 @@ mod test {
                 });
                 assert_eq!(-state.scroll_px_offset_for_scrollbar().y, px(expected_top));
             }
+        }
+    }
+
+    #[gpui::test]
+    fn test_scroll_event_visible_range_stays_within_items(cx: &mut TestAppContext) {
+        struct TestView(ListState);
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| div().h(px(20.)).into_any())
+                    .size_full()
+                    .py(px(30.))
+            }
+        }
+
+        let cx = &mut cx.add_empty_window();
+        for (item_count, scroll_down, expected) in [
+            (0, 10., 0..0),
+            (3, 10., 0..3),
+            // The viewport covers 10px to 110px of the items, which ends inside item 5.
+            (10, 10., 0..6),
+            // The bottom padding is in view, so the viewport ends past the last item.
+            (10, 1000., 8..10),
+        ] {
+            let state = ListState::new(item_count, crate::ListAlignment::Top, px(200.));
+            let events = Rc::new(RefCell::new(Vec::new()));
+            state.set_scroll_handler({
+                let events = events.clone();
+                move |event, _, _| {
+                    events
+                        .borrow_mut()
+                        .push((event.visible_range.clone(), event.count))
+                }
+            });
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+                cx.new(|_| TestView(state.clone())).into_any_element()
+            });
+            cx.simulate_scroll(point(px(1.), px(1.)), point(px(0.), px(-scroll_down)));
+            assert_eq!(*events.borrow(), [(expected, item_count)]);
         }
     }
 
