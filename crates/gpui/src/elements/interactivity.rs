@@ -2686,22 +2686,27 @@ impl Interactivity {
                         return;
                     };
                     let drag_state_type = value.as_ref().type_id();
-                    for (drop_state_type, listener) in &drop_listeners {
-                        if *drop_state_type != drag_state_type {
-                            continue;
-                        }
-                        cx.dispatch_drag_drop(|value, cx| {
-                            if let Some(predicate) = &can_drop_predicate
-                                && !predicate(value, window, cx)
-                            {
-                                return;
-                            }
-                            listener(value, window, cx);
-                            window.refresh();
-                            cx.stop_propagation();
-                        })
-                        .expect("checked for an active drag of this type above");
+                    let mut matching_listeners = drop_listeners
+                        .iter()
+                        .filter(|(drop_state_type, _)| *drop_state_type == drag_state_type)
+                        .peekable();
+                    if matching_listeners.peek().is_none() {
+                        return;
                     }
+                    // Dispatching consumes the drag, so every listener has to run in one dispatch.
+                    cx.dispatch_drag_drop(|value, cx| {
+                        if let Some(predicate) = &can_drop_predicate
+                            && !predicate(value, window, cx)
+                        {
+                            return;
+                        }
+                        for (_, listener) in matching_listeners {
+                            listener(value, window, cx);
+                        }
+                        window.refresh();
+                        cx.stop_propagation();
+                    })
+                    .expect("checked for an active drag above");
                 }
             });
         }
@@ -6759,5 +6764,84 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    struct DropListeners {
+        can_drop: bool,
+        predicate_calls: Rc<Cell<usize>>,
+        drops: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for DropListeners {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let can_drop = self.can_drop;
+            let predicate_calls = self.predicate_calls.clone();
+            let record = |name| {
+                let drops = self.drops.clone();
+                move || drops.borrow_mut().push(name)
+            };
+            let first = record("first u32");
+            let other_type = record("u64");
+            let second = record("second u32");
+            div()
+                .id("drop-listeners")
+                .size_full()
+                .on_drag(7u32, |_, _, _, cx| cx.new(|_| crate::Empty))
+                .can_drop(move |_, _, _| {
+                    predicate_calls.set(predicate_calls.get() + 1);
+                    can_drop
+                })
+                .on_drop(move |value: &u32, _, _| {
+                    assert_eq!(*value, 7);
+                    first();
+                })
+                .on_drop(move |_: &u64, _, _| other_type())
+                .on_drop(move |value: &u32, _, _| {
+                    assert_eq!(*value, 7);
+                    second();
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn drop_reaches_every_listener_for_the_dragged_type(cx: &mut TestAppContext) {
+        for (can_drop, expected) in [(true, vec!["first u32", "second u32"]), (false, vec![])] {
+            let predicate_calls = Rc::new(Cell::new(0));
+            let drops = Rc::new(RefCell::new(Vec::new()));
+            let (_, mut cx) = cx.add_window_view(|_, _| DropListeners {
+                can_drop,
+                predicate_calls: predicate_calls.clone(),
+                drops: drops.clone(),
+            });
+
+            cx.simulate_mouse_down(
+                point(px(10.), px(10.)),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+            cx.simulate_mouse_move(
+                point(px(30.), px(30.)),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+            assert!(cx.update(|_, cx| cx.has_active_drag()));
+
+            // Painting drag-over styles evaluates the predicate too.
+            predicate_calls.set(0);
+            cx.update(|window, cx| {
+                window.dispatch_event(
+                    MouseUpEvent {
+                        position: point(px(30.), px(30.)),
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                assert_eq!(predicate_calls.get(), 1);
+            });
+            assert_eq!(*drops.borrow(), expected);
+            assert!(!cx.update(|_, cx| cx.has_active_drag()));
+        }
     }
 }
