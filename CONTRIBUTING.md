@@ -87,6 +87,12 @@ it runs both groups under Sway. Use the [transition helpers](./crates/gpui_platf
 to subscribe before making a request and wait for the state you need, not a
 specific number of callbacks.
 
+The [test platform suite](./crates/gpui/tests/test_platform/main.rs) runs the
+cases in `bounds.rs` and `window.rs` against GPUI's simulated windows too, so
+a mismatch between `TestPlatform` and the real backends fails a test. Run it
+with `cargo test -p gpui --features test-support --test test_platform`. If a
+case fails only there, fix `TestPlatform`.
+
 Keep `gpui_platform/tests` independent of OS APIs, raw handles and external
 display tools. Use `inspect_window_on` in the [Windows backend](./crates/gpui_platform_windows/src/window.rs)
 for tests that need a real HWND and message loop.

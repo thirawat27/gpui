@@ -17,7 +17,7 @@ workspace = true
 
 [features]
 default = ["multithreaded"]
-multithreaded = ["dep:wasm_thread", "gpui_scheduler/wasm-threads"]
+multithreaded = ["dep:wasm_thread"]
 
 [lib]
 path = "src/gpui_platform_web.rs"
@@ -31,7 +31,6 @@ unicode-segmentation.workspace = true
 [target.'cfg(target_family = "wasm")'.dependencies]
 gpui.workspace = true
 gpui_util.workspace = true
-gpui_scheduler.workspace = true
 parking_lot = { workspace = true, features = ["nightly"] }
 gpui_renderer_wgpu.workspace = true
 http_client.workspace = true
@@ -112,9 +111,6 @@ futures.workspace = true
 gpui.workspace = true
 gpui_util.workspace = true
 smallvec.workspace = true
-
-[package.metadata.cargo-shear]
-ignored = ["gpui_scheduler"]
 
 [package.metadata.docs.rs]
 targets = ["wasm32-unknown-unknown"]

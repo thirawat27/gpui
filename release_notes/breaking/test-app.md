@@ -59,8 +59,8 @@ To preserve `TestAppWindow::draw()` without presenting, use
 
 Use `app.new(...)` from `AppContext` to create an entity and `Entity::update`
 or `Entity::read_with` to access it. Replace `app.background_spawn(future)`
-with `app.background_executor().spawn(future)`. Import
-`gpui::TestBackgroundExecutorExt` for `app.background_executor().advance_clock(...)`.
+with `app.background_executor().spawn(future)`. Keep calling
+`app.advance_clock(...)`.
 
 For custom window options, `ApplicationHandle::open_window` takes a builder
 that returns an entity, not a view, and returns a `Result`:

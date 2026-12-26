@@ -3,7 +3,7 @@ import MobileDrawer from "./MobileDrawer";
 
 interface Props {
   label: string;
-  until: "sm" | "lg" | "xl";
+  until: "sm" | "lg";
   iconOnly?: boolean;
   class?: string;
 }
@@ -12,7 +12,6 @@ const { label, until, iconOnly = false, class: className } = Astro.props;
 const breakpoints = {
   sm: ["sm:hidden", "(width < 40rem)"],
   lg: ["lg:hidden", "(width < 64rem)"],
-  xl: ["xl:hidden", "(width < 80rem)"],
 } as const;
 const [visibility, media] = breakpoints[until];
 ---

@@ -12,14 +12,22 @@ executor.spawn_dedicated_with_priority(ThreadPriority::High, move |_| future)
 ```
 
 The closure runs on the dedicated thread, so it can also construct a `!Send`
-future there. Its output must be `Send + Sync`. The old APIs remain deprecated
+future there. Its output must be `Send`. The old APIs remain deprecated
 for one release. Tests now run this work on the deterministic scheduler, so
 avoid blocking waits. On the web, dedicated work requires threading support
 and runs on a worker without OS priority control.
 
 For custom schedulers, `DedicatedOptions::priority` now uses `ThreadPriority`.
 Convert existing `Priority` values with `.into()` to preserve interactive
-and utility QoS on Apple platforms. Custom schedulers must now implement
-`Scheduler::spawn_dedicated_thread` to start the supplied body on a named
-thread without blocking the caller. On the web, create a worker in this
-method; `wasm-threads` alone no longer creates workers.
+and utility QoS on Apple platforms. Remove `Scheduler::spawn_realtime` from
+custom schedulers. Realtime work now starts through
+`Scheduler::start_dedicated_session` with `ThreadPriority::High`.
+
+If you called `scheduler.spawn_realtime(f)` on a `Scheduler` directly, use an
+executor instead. Detach the task, because dropping it cancels the work:
+
+```rust
+BackgroundExecutor::new(scheduler)
+    .spawn_dedicated_with_priority(ThreadPriority::High, move |_| async move { f() })
+    .detach();
+```

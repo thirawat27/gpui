@@ -24,9 +24,9 @@ window before readback. This can run next-frame callbacks. Call
 `cx.run_until_parked()` separately to settle tasks. To read the last rendered
 scene without a tick, use `window.render_to_image()` inside a window update.
 
-Import `gpui::AppContext` for `update_window`. Move `advance_clock`,
-`allow_parking` and `forbid_parking` to `cx.background_executor()` with
-`gpui::TestBackgroundExecutorExt` in scope. For a typed window handle, replace
+Import `gpui::AppContext` for `update_window`. Keep calling
+`cx.advance_clock(...)`. Move `allow_parking` and `forbid_parking` to
+`cx.background_executor()` with `gpui::TestBackgroundExecutorExt` in scope. For a typed window handle, replace
 `cx.simulate_window_scale_factor_change(window.into(), scale)` with:
 
 ```rust

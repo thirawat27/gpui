@@ -8,8 +8,8 @@ use crate::{
     IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId,
     ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
     MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
-    PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement,
-    Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
+    PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Size, Style,
+    StyleRefinement, Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
     geometry::PrecisePixels, point, size, window::ElementMouseListener,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
@@ -2252,6 +2252,7 @@ impl Interactivity {
                 drag.drag_listener.is_some()
                     || !drag.drop_listeners.is_empty()
                     || !drag.drag_over_styles.is_empty()
+                    || !drag.group_drag_over_styles.is_empty()
             })
             || self.tooltip_builder.is_some()
             || window.is_inspector_picking(cx)
@@ -2803,6 +2804,11 @@ impl Interactivity {
                                 let is_activation_key = (stroke.key.eq("enter")
                                     || stroke.key.eq("space"))
                                     && !stroke.modifiers.modified();
+                                // A repeat belongs to the press that started it, which may
+                                // have been on an element that has since lost focus.
+                                if is_activation_key && event.is_held {
+                                    return;
+                                }
                                 *pending_keyboard_down.borrow_mut() =
                                     is_activation_key.then_some(window.focus_generation());
                             }
@@ -3111,6 +3117,7 @@ impl Interactivity {
             let allow_concurrent_scroll = style.allow_concurrent_scroll;
             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
             let line_height = window.line_height();
+            let viewport_size = hitbox.bounds.size;
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
             let scroll_max = self.scroll_max;
@@ -3118,7 +3125,7 @@ impl Interactivity {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
-                    let mut delta = event.delta.pixel_delta(line_height);
+                    let mut delta = event.delta.pixel_delta(line_height, viewport_size);
 
                     if restrict_scroll_to_axis
                         && event.delta.precise()
@@ -3129,12 +3136,22 @@ impl Interactivity {
                             .filter(&mut delta, event.touch_phase);
                     }
 
+                    // Input redirected to the other axis moves by that axis's page size,
+                    // e.g. a vertical page over a horizontal strip.
+                    let redirected_delta = match event.delta {
+                        ScrollDelta::Pages(_) => event.delta.pixel_delta(
+                            line_height,
+                            size(viewport_size.height, viewport_size.width),
+                        ),
+                        ScrollDelta::Pixels(_) | ScrollDelta::Lines(_) => delta,
+                    };
+
                     let mut delta_x = match overflow.x {
                         Overflow::Scroll if !delta.x.is_zero() => delta.x,
                         Overflow::Scroll
                             if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll =>
                         {
-                            delta.y
+                            redirected_delta.y
                         }
                         Overflow::Visible
                         | Overflow::Clip
@@ -3146,7 +3163,7 @@ impl Interactivity {
                         Overflow::Scroll
                             if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll =>
                         {
-                            delta.x
+                            redirected_delta.x
                         }
                         Overflow::Visible
                         | Overflow::Clip
@@ -3229,7 +3246,10 @@ impl Interactivity {
                 {
                     !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
                 } else if let Some(element_state) = element_state {
+                    // Layout runs before there is a hitbox, so it has to ignore hover after a key
+                    // press here, as `HitboxId::is_hovered` does for paint.
                     !window.last_input_was_touch()
+                        && !window.last_input_was_keyboard()
                         && element_state
                             .hover_state
                             .as_ref()
@@ -3249,6 +3269,7 @@ impl Interactivity {
                     !window.last_input_was_touch() && hitbox.is_hovered(window)
                 } else if let Some(element_state) = element_state {
                     !window.last_input_was_touch()
+                        && !window.last_input_was_keyboard()
                         && element_state
                             .hover_state
                             .as_ref()
@@ -4010,7 +4031,6 @@ impl ScrollHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TestBackgroundExecutorExt as _;
     use crate::{
         AnyWindowHandle, AppContext as _, Context, Div, GestureTuning, InputEvent, IntoElement,
         Keystroke, Modifiers, MouseMoveEvent, ScrollDelta, TestAppContext, TouchEvent, TouchId,
@@ -4389,6 +4409,87 @@ mod tests {
         cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true, false]);
+    }
+
+    /// White text on black, swapped while hovered. The underline takes the text color.
+    struct HoverColorsTestRow {
+        group: bool,
+    }
+
+    impl Render for HoverColorsTestRow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let swap = |style: StyleRefinement| style.bg(crate::white()).text_color(crate::black());
+            let row = div()
+                .id("row")
+                .size_full()
+                .bg(crate::black())
+                .text_color(crate::white())
+                .underline()
+                .child("Row");
+            div().size_full().group("list").child(if self.group {
+                row.group_hover("list", swap)
+            } else {
+                row.hover(swap)
+            })
+        }
+    }
+
+    struct HoverColorsTestView {
+        row: crate::Entity<HoverColorsTestRow>,
+        cached: bool,
+    }
+
+    impl Render for HoverColorsTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let row = crate::AnyView::from(self.row.clone());
+            let size = StyleRefinement::default().w(px(100.)).h(px(40.));
+            div().size_full().child(if self.cached {
+                row.cached(size).into_any_element()
+            } else {
+                div().w(px(100.)).h(px(40.)).child(row).into_any_element()
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn hover_text_and_background_agree_after_key_press(cx: &mut TestAppContext) {
+        let normal = (crate::black().into(), crate::white());
+        let hovered = (crate::white().into(), crate::black());
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(300.), px(300.));
+
+        for (group, cached) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (_, mut cx) = cx.add_window_view(|_, cx| HoverColorsTestView {
+                row: cx.new(|_| HoverColorsTestRow { group }),
+                cached,
+            });
+            // Draws any pending frame, then returns the row's background and text color.
+            let painted_colors = |cx: &mut VisualTestContext| {
+                cx.run_frame();
+                cx.update(|window, _| {
+                    let (quads, underlines) = (window.painted_quads(), window.painted_underlines());
+                    assert_eq!((quads.len(), underlines.len()), (1, 1));
+                    (quads[0].background, underlines[0].color)
+                })
+            };
+            let case = format!("group hover: {group}, cached view: {cached}");
+
+            // The simulated pointer starts at the origin, over the row. Redraw after moving it
+            // away, so that no hover is left from the first frame.
+            cx.simulate_mouse_move(outside, None, Modifiers::default());
+            cx.update(|window, _| window.refresh());
+            assert_eq!(painted_colors(&mut cx), normal, "{case}");
+            cx.simulate_mouse_move(inside, None, Modifiers::default());
+            assert_eq!(painted_colors(&mut cx), hovered, "{case}");
+
+            // The pointer rests on the row while a key goes down.
+            cx.simulate_keystrokes("a");
+            assert_eq!(painted_colors(&mut cx), normal, "{case}");
+
+            // The next pointer movement brings the hover back.
+            cx.simulate_mouse_move(inside + point(px(1.), px(0.)), None, Modifiers::default());
+            assert_eq!(painted_colors(&mut cx), hovered, "{case}");
+        }
     }
 
     struct HoverListenerModeLayoutTestView {
@@ -4822,6 +4923,61 @@ mod tests {
     }
 
     #[gpui::test]
+    fn group_drag_over_applies_to_elements_without_other_interactivity(cx: &mut TestAppContext) {
+        struct DraggedItem;
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("source")
+                            .size(px(20.))
+                            .on_drag(DraggedItem, |_, _, _, cx| cx.new(|_| crate::Empty)),
+                    )
+                    .child(
+                        div().size(px(50.)).group("target").child(
+                            div()
+                                .size(px(10.))
+                                .bg(crate::red())
+                                .group_drag_over::<DraggedItem>("target", |style| {
+                                    style.bg(crate::blue())
+                                }),
+                        ),
+                    )
+            }
+        }
+
+        fn paints(cx: &mut VisualTestContext, color: crate::Hsla) -> bool {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.background == color.into())
+            })
+        }
+
+        let (_, mut cx) = cx.add_window_view(|_, _| View);
+        let cx = &mut cx;
+        let left = crate::MouseButton::Left;
+        cx.simulate_mouse_down(point(px(5.), px(5.)), left, Modifiers::none());
+        cx.simulate_mouse_move(point(px(15.), px(15.)), left, Modifiers::none());
+        assert!(cx.update(|_, cx| cx.has_active_drag()));
+        assert!(paints(cx, crate::red()) && !paints(cx, crate::blue()));
+
+        // Over the group, but not over the styled child.
+        cx.simulate_mouse_move(point(px(40.), px(60.)), left, Modifiers::none());
+        assert!(paints(cx, crate::blue()) && !paints(cx, crate::red()));
+
+        cx.simulate_mouse_move(point(px(200.), px(200.)), left, Modifiers::none());
+        assert!(paints(cx, crate::red()) && !paints(cx, crate::blue()));
+    }
+
+    #[gpui::test]
     fn scroll_handle_skips_rows_outside_the_viewport(cx: &mut TestAppContext) {
         let cx = &mut cx.add_empty_window();
         let column = ScrollColumn {
@@ -5019,7 +5175,6 @@ mod tests {
             })
             .unwrap();
         test_app
-            .background_executor()
             .advance_clock(GestureTuning::default().long_press_duration + Duration::from_millis(1));
         test_app.run_until_parked();
 
@@ -5166,9 +5321,7 @@ mod tests {
         let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
         let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
-        test_app
-            .background_executor()
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
         assert!(matches!(
@@ -5176,7 +5329,7 @@ mod tests {
             Some(ActiveTooltip::WaitingForShow { .. })
         ));
 
-        test_app.background_executor().advance_clock(extra_delay);
+        test_app.advance_clock(extra_delay);
         test_app.run_until_parked();
 
         assert!(matches!(
@@ -5192,9 +5345,7 @@ mod tests {
         let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
         let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
-        test_app
-            .background_executor()
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
         assert!(matches!(
@@ -5240,9 +5391,7 @@ mod tests {
 
         assert!(active_tooltip.borrow().is_none());
 
-        test_app
-            .background_executor()
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
         assert!(active_tooltip.borrow().is_none());
@@ -5251,9 +5400,7 @@ mod tests {
     #[test]
     fn tooltip_hides_when_parent_clips_the_pointer() {
         let (mut test_app, any_window, captured_active_tooltip) = setup_tooltip_owner_test(None);
-        test_app
-            .background_executor()
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
         let active_tooltip = captured_active_tooltip
@@ -5308,9 +5455,7 @@ mod tests {
                 window.draw(cx).clear(cx);
             })
             .unwrap();
-        test_app
-            .background_executor()
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
         test_app
             .update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
@@ -5325,9 +5470,7 @@ mod tests {
         let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
         let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
-        test_app
-            .background_executor()
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
         test_app.run_frame();
 
@@ -5694,13 +5837,27 @@ mod tests {
     }
 
     fn key_down(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
+        dispatch_key_down(cx, window, key, false);
+    }
+
+    /// A key-down the platform generated by auto-repeating a held key.
+    fn key_repeat(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
+        dispatch_key_down(cx, window, key, true);
+    }
+
+    fn dispatch_key_down(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        key: &str,
+        is_held: bool,
+    ) {
         let os = cx.read(|cx| cx.platform_info().os);
         let keystroke = Keystroke::parse_with_os(key, os).unwrap();
         cx.update_window(window, |_, window, cx| {
             window.dispatch_event(
                 KeyDownEvent {
                     keystroke,
-                    is_held: false,
+                    is_held,
                     prefer_character_input: false,
                 }
                 .to_platform_input(),
@@ -5796,6 +5953,49 @@ mod tests {
 
         // ...so neither element is clicked: "a" never saw the up, and "b"
         // never saw the down.
+        assert!(clicks.borrow().is_empty(), "clicks: {:?}", clicks.borrow());
+    }
+
+    /// An auto-repeat of a key that was pressed on another element must not
+    /// arm the newly focused element, so releasing the key doesn't click it.
+    #[test]
+    fn keyboard_activation_ignores_repeats_after_focus_change() {
+        let (mut cx, window, clicks, focus_a, focus_b) = setup_keyboard_activation_test();
+
+        focus_and_draw(&mut cx, window, &focus_a);
+        key_down(&mut cx, window, "enter");
+        focus_and_draw(&mut cx, window, &focus_b);
+        key_repeat(&mut cx, window, "enter");
+        key_up(&mut cx, window, "enter");
+
+        assert!(clicks.borrow().is_empty(), "clicks: {:?}", clicks.borrow());
+    }
+
+    /// Holding an activation key on one element still clicks it once on release.
+    #[test]
+    fn keyboard_activation_survives_its_own_repeats() {
+        let (mut cx, window, clicks, focus_a, _focus_b) = setup_keyboard_activation_test();
+
+        focus_and_draw(&mut cx, window, &focus_a);
+        key_down(&mut cx, window, "space");
+        key_repeat(&mut cx, window, "space");
+        key_repeat(&mut cx, window, "space");
+        key_up(&mut cx, window, "space");
+
+        assert_eq!(*clicks.borrow(), vec!["a"]);
+    }
+
+    /// Repeats of another held key still cancel the activation, like its first press.
+    #[test]
+    fn keyboard_activation_cleared_by_repeats_of_another_key() {
+        let (mut cx, window, clicks, focus_a, _focus_b) = setup_keyboard_activation_test();
+
+        focus_and_draw(&mut cx, window, &focus_a);
+        key_down(&mut cx, window, "a");
+        key_down(&mut cx, window, "enter");
+        key_repeat(&mut cx, window, "a");
+        key_up(&mut cx, window, "enter");
+
         assert!(clicks.borrow().is_empty(), "clicks: {:?}", clicks.borrow());
     }
 
@@ -6194,6 +6394,8 @@ mod tests {
         let mostly_y = ScrollDelta::Pixels(point(px(-4.), px(-10.)));
         let equal = ScrollDelta::Pixels(point(px(-8.), px(-8.)));
         let wheel = ScrollDelta::Lines(point(0., -1.));
+        let page_x = ScrollDelta::Pages(point(-1., 0.));
+        let page_y = ScrollDelta::Pages(point(0., -1.));
         check(
             || div().id("x").overflow_x_scroll(),
             &[
@@ -6201,6 +6403,7 @@ mod tests {
                 (vertical, point(-10., 0.)),
                 (mostly_y, point(-4., 0.)),
                 (wheel, point(-20., 0.)),
+                (page_x, point(-100., 0.)),
             ],
         );
         check(
@@ -6209,6 +6412,7 @@ mod tests {
                 (vertical, point(0., -10.)),
                 (horizontal, point(0., -10.)),
                 (mostly_x, point(0., -4.)),
+                (page_y, point(0., -100.)),
             ],
         );
         check(
@@ -6218,6 +6422,7 @@ mod tests {
                 (wheel, point(0., 0.)),
                 (mostly_y, point(0., 0.)),
                 (mostly_x, point(-10., 0.)),
+                (page_y, point(0., 0.)),
             ],
         );
         check(
@@ -6226,6 +6431,7 @@ mod tests {
                 (horizontal, point(0., 0.)),
                 (mostly_x, point(0., 0.)),
                 (wheel, point(0., -20.)),
+                (page_x, point(0., 0.)),
             ],
         );
         check(
@@ -6276,6 +6482,42 @@ mod tests {
                 expected.map(px),
                 "{phase:?} {delta:?}"
             );
+        }
+    }
+
+    #[gpui::test]
+    fn redirected_page_scroll_moves_by_the_scrolled_axis_extent(cx: &mut TestAppContext) {
+        struct Viewport {
+            build: fn() -> Stateful<Div>,
+        }
+
+        impl Render for Viewport {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                (self.build)().child(
+                    div()
+                        .flex_none()
+                        .size(px(2000.))
+                        .debug_selector(|| "content".into()),
+                )
+            }
+        }
+
+        let vertical_page = ScrollDelta::Pages(point(0., -1.));
+        let horizontal_page = ScrollDelta::Pages(point(-1., 0.));
+        let wide: fn() -> Stateful<Div> =
+            || div().id("wide").w(px(300.)).h(px(30.)).overflow_x_scroll();
+        let tall: fn() -> Stateful<Div> =
+            || div().id("tall").w(px(30.)).h(px(300.)).overflow_y_scroll();
+        for (build, delta, expected) in [
+            (wide, vertical_page, point(-300., 0.)),
+            (wide, horizontal_page, point(-300., 0.)),
+            (tall, horizontal_page, point(0., -300.)),
+            (tall, vertical_page, point(0., -300.)),
+        ] {
+            let (_, ref mut cx) = cx.add_window_view(|_, _| Viewport { build });
+            let before = cx.debug_bounds("content").unwrap().origin;
+            let after = scroll_content(cx, delta, TouchPhase::Moved);
+            assert_eq!(after - before, expected.map(px), "input: {delta:?}");
         }
     }
 

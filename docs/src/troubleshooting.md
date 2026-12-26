@@ -20,7 +20,9 @@ Without it, the fallback text system lays out text but doesn't draw glyphs.
    for Wayland or `DISPLAY` for X11. Setting the variable doesn't give your shell
    access to the display server.
 
-Without a usable display backend, your app may start in headless mode.
+Without a usable display backend, your app may start in headless mode. On Linux,
+windows then open and run but show nothing. On Windows, opening one fails.
+`App::graphical_environment` returns `None` in this mode.
 
 ## The build reports a Metal or Xcode error on macOS {#metal-or-xcode-errors}
 

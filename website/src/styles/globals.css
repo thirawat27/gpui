@@ -67,6 +67,10 @@
 }
 
 @theme {
+  --color-site: light-dark(
+    var(--color-neutral-100),
+    color-mix(in oklab, var(--color-neutral-900) 70%, var(--color-neutral-950))
+  );
   --spacing-page-gutter: clamp(1rem, 4vw, 3.5rem);
   --container-reading: 37rem;
   --container-feature: 65rem;

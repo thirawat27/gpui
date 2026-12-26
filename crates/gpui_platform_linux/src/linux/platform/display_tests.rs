@@ -6,8 +6,8 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AsyncApp, ClipboardItem, FocusHandle, Image, ImageFormat, MouseButton, Pixels, Point,
-    ScrollDelta, ScrollSource, Window, WindowHandle, WindowOptions, WindowVisibility,
+    AsyncApp, ClipboardItem, ClipboardKind, FocusHandle, Image, ImageFormat, MouseButton, Pixels,
+    Point, ScrollDelta, ScrollSource, Window, WindowHandle, WindowOptions, WindowVisibility,
     WindowingModes, div, point, prelude::*, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -76,6 +76,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);
         check_pointer(handle, &mut received, cx).await;
+        #[cfg(feature = "x11")]
+        check_xdnd_position(handle, &mut received, cx).await;
         check_minimize_without_unmapping(cx).await;
     }
     handle
@@ -178,7 +180,7 @@ impl Render for Probe {
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 // Wayland needs a selection serial from a real input event.
                 if let Some(item) = this.copy.take() {
-                    cx.write_to_clipboard(item);
+                    cx.write_clipboard(ClipboardKind::Standard, item);
                 }
                 let _ = this
                     .events
@@ -195,7 +197,7 @@ impl Render for Probe {
                 let at = device_point(event.position, window.scale_factor());
                 let _ = this.events.unbounded_send(match event.delta {
                     ScrollDelta::Lines(lines) => Event::Scroll(at, event.source, lines),
-                    ScrollDelta::Pixels(_) => Event::PreciseScroll,
+                    ScrollDelta::Pixels(_) | ScrollDelta::Pages(_) => Event::PreciseScroll,
                 });
             }))
     }
@@ -326,6 +328,58 @@ async fn check_pointer(
             Some(Event::Scroll(end, ScrollSource::Pointer, delta))
         );
     }
+}
+
+#[cfg(feature = "x11")]
+async fn check_xdnd_position(
+    handle: WindowHandle<Probe>,
+    events: &mut mpsc::UnboundedReceiver<Event>,
+    cx: &mut AsyncApp,
+) {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt as _, EventMask};
+
+    let (connection, screen) = x11rb::connect(None).unwrap();
+    let atoms = crate::linux::XcbAtoms::new(&connection)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let window = x11_window(handle, cx).parse().unwrap();
+    let root = connection.setup().roots[screen].root;
+    // Leave the pointer at the end of check_pointer's drag. The source sent
+    // this position before the pointer moved there.
+    let scale = handle
+        .update(cx, |_, window, _| window.scale_factor())
+        .unwrap();
+    let at = device_point(point(px(240.), px(140.)), scale);
+    let pos = connection
+        .translate_coordinates(window, root, at.x as i16, at.y as i16)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let packed = (u32::from(pos.dst_x as u16) << 16) | u32::from(pos.dst_y as u16);
+    let send = |kind, data: [u32; 5]| {
+        let event = ClientMessageEvent::new(32, window, kind, data);
+        connection
+            .send_event(false, window, EventMask::NO_EVENT, event)
+            .unwrap();
+    };
+
+    // Hold the selection so we can check the position while the data is pending.
+    connection
+        .set_selection_owner(window, atoms.XdndSelection, x11rb::CURRENT_TIME)
+        .unwrap();
+    send(atoms.XdndEnter, [window, 5 << 24, atoms.TextUriList, 0, 0]);
+    send(
+        atoms.XdndPosition,
+        [window, 0, packed, 0, atoms.XdndActionCopy],
+    );
+    connection.flush().unwrap();
+    assert_eq!(events.next().await, Some(Event::Drag(at, false)));
+    send(atoms.XdndLeave, [window, 0, 0, 0, 0]);
+    connection.flush().unwrap();
+    // Keep the source connected until GPUI reports the last position on leave.
+    assert_eq!(events.next().await, Some(Event::Drag(at, false)));
 }
 
 struct CountRenders(Rc<Cell<usize>>);
@@ -478,22 +532,27 @@ fn check_selection(cx: &AsyncApp) {
             ClipboardItem::new_string(String::new()),
             ClipboardItem::new_string("replacement".into()),
         ] {
-            cx.write_to_clipboard(item.clone());
-            assert_eq!(cx.read_from_clipboard(), Some(item));
+            cx.write_clipboard(ClipboardKind::Standard, item.clone());
+            assert_eq!(cx.read_clipboard(ClipboardKind::Standard), Some(item));
         }
 
         let image = Image::from_bytes(ImageFormat::PNG, PNG.to_vec());
-        cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
-        cx.write_to_clipboard(ClipboardItem::new_image(&image));
-        let result = cx.read_from_clipboard().expect("missing clipboard image");
+        cx.write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("before".into()),
+        );
+        cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_image(&image));
+        let result = cx
+            .read_clipboard(ClipboardKind::Standard)
+            .expect("missing clipboard image");
         let [gpui::ClipboardEntry::Image(actual)] = result.entries() else {
             panic!("expected only an image");
         };
         assert_eq!(actual.format, image.format);
         assert!(actual.bytes().starts_with(image.bytes()));
         let after = ClipboardItem::new_string("after".into());
-        cx.write_to_clipboard(after.clone());
-        assert_eq!(cx.read_from_clipboard(), Some(after));
+        cx.write_clipboard(ClipboardKind::Standard, after.clone());
+        assert_eq!(cx.read_clipboard(ClipboardKind::Standard), Some(after));
 
         let paths = ["/one file.txt", "/資料/two.txt"];
         let item = ClipboardItem {
@@ -504,7 +563,7 @@ fn check_selection(cx: &AsyncApp) {
                 paths.join("\n").into(),
             ],
         };
-        cx.write_to_clipboard(item.clone());
-        assert_eq!(cx.read_from_clipboard(), Some(item));
+        cx.write_clipboard(ClipboardKind::Standard, item.clone());
+        assert_eq!(cx.read_clipboard(ClipboardKind::Standard), Some(item));
     });
 }

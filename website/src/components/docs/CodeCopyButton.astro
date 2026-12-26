@@ -1,0 +1,62 @@
+---
+import { Check, Copy, X } from "lucide-react";
+---
+
+<template id="code-copy-button">
+  <button
+    type="button"
+    aria-label="Copy code"
+    title="Copy code"
+    class:list={[
+      "group mt-2 mr-2 grid size-7 cursor-pointer place-items-center self-start rounded-sm md:mt-2",
+      "text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900",
+      "dark:text-neutral-500 dark:hover:bg-neutral-800 dark:hover:text-neutral-100",
+    ]}
+  >
+    <Copy size={12} className="group-data-result:hidden" />
+    <Check
+      size={12}
+      className="hidden text-green-600 group-data-[result=copied]:block"
+    />
+    <X size={12} className="hidden group-data-[result=failed]:block" />
+    <span role="status" class="sr-only"></span>
+  </button>
+</template>
+
+<script>
+  const template =
+    document.querySelector<HTMLTemplateElement>("#code-copy-button")!;
+  for (const figure of document.querySelectorAll(
+    "[data-markdown-prose] figure[data-rehype-pretty-code-figure]",
+  )) {
+    const code = figure.querySelector("pre > code")!;
+    const button = document
+      .importNode(template.content, true)
+      .querySelector("button")!;
+    const status = button.querySelector("[role=status]")!;
+    let reset: ReturnType<typeof setTimeout>;
+
+    button.addEventListener("click", async () => {
+      try {
+        // Pretty Code inserts a single space to keep empty grid lines visible.
+        const text = (code.textContent ?? "").replace(/^ $/gm, "");
+        await navigator.clipboard.writeText(text);
+        button.dataset.result = "copied";
+        button.title = "Copied!";
+      } catch {
+        button.dataset.result = "failed";
+        button.title = "Copy failed";
+      }
+
+      status.textContent = button.title;
+      clearTimeout(reset);
+      reset = setTimeout(() => {
+        delete button.dataset.result;
+        status.textContent = "";
+        button.title = "Copy code";
+      }, 2000);
+    });
+
+    figure.append(button);
+  }
+</script>

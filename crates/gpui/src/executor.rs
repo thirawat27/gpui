@@ -1,13 +1,11 @@
 use crate::{App, PlatformDispatcher, platform_scheduler::PlatformScheduler};
 use futures::{FutureExt as _, future::LocalBoxFuture};
-use gpui_scheduler::{Scheduler, SystemTime};
+use gpui_scheduler::{
+    DedicatedBuilder, DedicatedExecutor, Instant, LocalExecutor as SchedulerLocalExecutor,
+    Priority, Scheduler, SystemTime, Task, ThreadPriority, Timer,
+};
 use gpui_util::{TryFutureExt, TryFutureExtBacktrace};
 use std::{fmt, future::Future, sync::Arc, time::Duration};
-
-pub use gpui_scheduler::{
-    DedicatedBuilder, DedicatedExecutor, FallibleTask, Instant,
-    LocalExecutor as SchedulerLocalExecutor, Priority, Task, ThreadPriority, Timer,
-};
 
 /// A pointer to the executor that is currently running,
 /// for spawning background tasks.
@@ -124,12 +122,13 @@ impl BackgroundExecutor {
     where
         F: FnOnce(SchedulerLocalExecutor) -> Fut + Send + 'static,
         Fut: Future + 'static,
-        Fut::Output: Send + Sync + 'static,
+        Fut::Output: Send + 'static,
     {
         self.inner.spawn_dedicated_with_priority(priority, f)
     }
 
     /// Starts a dedicated session shared by all tasks spawned on the returned executor.
+    /// Dropping the executor cancels those tasks, including detached ones.
     /// For a single task or a named thread, use [`Self::dedicated`] instead.
     #[track_caller]
     pub fn dedicated_executor(&self) -> DedicatedExecutor {
@@ -367,7 +366,7 @@ mod test {
     use super::*;
     #[cfg(not(target_family = "wasm"))]
     use crate::TestAppContext;
-    use crate::{TestBackgroundExecutorExt as _, platform::TestPlatform, test::new_scheduler};
+    use crate::{TestBackgroundExecutorExt as _, platform::TestPlatform, test::new_runtime};
     use std::{cell::RefCell, rc::Rc};
 
     static_assertions::assert_not_impl_any!(ForegroundExecutor: Send, Sync);
@@ -420,7 +419,8 @@ mod test {
 
     #[test]
     fn timer_completes_at_expiration_without_a_background_task() {
-        let scheduler = new_scheduler(0);
+        let runtime = new_runtime(0);
+        let scheduler = runtime.scheduler();
         let executor = ForegroundExecutor::from(scheduler.foreground()).background_executor();
         assert_eq!(executor.timer(Duration::ZERO).now_or_never(), Some(()));
         assert!(!scheduler.has_pending_tasks());
@@ -436,25 +436,27 @@ mod test {
 
     #[test]
     fn executor_reads_monotonic_and_utc_time_from_the_test_clock() {
-        let scheduler = new_scheduler(0);
+        let runtime = new_runtime(0);
+        let scheduler = runtime.scheduler();
         let clock = scheduler.clock();
         let executor = ForegroundExecutor::from(scheduler.foreground()).background_executor();
         let start = executor.now();
         clock.set_utc_now(SystemTime::UNIX_EPOCH);
         let elapsed = Duration::from_secs(10);
-        executor.advance_clock(elapsed);
+        scheduler.advance_clock(elapsed);
         assert_eq!(executor.now(), start + elapsed);
         assert_eq!(executor.utc_now(), SystemTime::UNIX_EPOCH + elapsed);
     }
 
     #[test]
     fn scheduler_conversions_preserve_the_executor_and_session() {
-        let scheduler = new_scheduler(0);
+        let runtime = new_runtime(0);
+        let scheduler = runtime.scheduler();
         let local = scheduler.foreground();
         let session = local.session_id();
         let foreground = ForegroundExecutor::from(local);
         let background = foreground.background_executor();
-        let scheduler: Arc<dyn Scheduler> = scheduler;
+        let scheduler: Arc<dyn Scheduler> = scheduler.clone();
 
         assert!(std::ptr::eq(foreground.as_ref(), &foreground.inner));
         assert!(std::ptr::eq(background.as_ref(), &background.inner));
@@ -475,7 +477,8 @@ mod test {
 
     #[test]
     fn test_sessions_share_cpu_overrides_and_simulate_background_execution() {
-        let scheduler = new_scheduler(0);
+        let runtime = new_runtime(0);
+        let scheduler = runtime.scheduler();
         let first = ForegroundExecutor::from(scheduler.foreground()).background_executor();
         let second = ForegroundExecutor::from(scheduler.foreground()).background_executor();
         assert_eq!(first.num_cpus(), 4);
@@ -486,7 +489,7 @@ mod test {
 
         assert!(first.is_main_thread());
         let task = first.spawn(async move { second.is_main_thread() });
-        first.run_until_parked();
+        scheduler.run();
         assert_eq!(task.now_or_never(), Some(false));
         assert!(first.is_main_thread());
     }
@@ -494,7 +497,8 @@ mod test {
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn idle_polls_respect_blocked_sessions() {
-        let scheduler = new_scheduler(0);
+        let runtime = new_runtime(0);
+        let scheduler = runtime.scheduler();
         let first = ForegroundExecutor::from(scheduler.foreground());
         let second = ForegroundExecutor::from(scheduler.foreground());
         let pending = first.spawn_when_idle(None, async {});
@@ -507,13 +511,14 @@ mod test {
 
     #[test]
     fn app_executors_use_the_supplied_scheduler_and_session() {
-        let scheduler = new_scheduler(0);
+        let runtime = new_runtime(0);
+        let scheduler = runtime.scheduler();
         let local = scheduler.foreground();
         let session = local.session_id();
         let app = create_test_app(local.into());
         let background = app.background_executor();
         let foreground = app.foreground_executor();
-        let scheduler: Arc<dyn Scheduler> = scheduler;
+        let scheduler: Arc<dyn Scheduler> = scheduler.clone();
         assert!(Arc::ptr_eq(background.inner.scheduler(), &scheduler));
         assert!(Arc::ptr_eq(foreground.scheduler(), &scheduler));
         assert_eq!(foreground.inner.session_id(), session);
@@ -522,13 +527,14 @@ mod test {
             assert!(local.is_test());
             local.session_id()
         });
-        background.run_until_parked();
+        runtime.scheduler().run();
         assert_ne!(task.now_or_never().unwrap(), foreground.inner.session_id());
     }
 
     #[test]
     fn send_foreground_executor_submits_from_worker() {
-        let scheduler = new_scheduler(0);
+        let runtime = new_runtime(0);
+        let scheduler = runtime.scheduler();
         let foreground_executor = ForegroundExecutor::from(scheduler.foreground());
         let main_thread = std::thread::current().id();
         let foreground_executor = foreground_executor.to_send();
@@ -547,7 +553,8 @@ mod test {
 
     #[test]
     fn sanity_test_tasks_run() {
-        let scheduler = new_scheduler(0);
+        let runtime = new_runtime(0);
+        let scheduler = runtime.scheduler();
         let app = create_test_app(scheduler.foreground().into());
         let foreground_executor = app.foreground_executor();
 

@@ -26,6 +26,7 @@ use crate::messages::{
     WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_KEYBOARD_LAYOUT_CHANGED, WM_GPUI_PRESENTABILITY_CHANGED,
     WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG, WM_GPUI_START_WINDOW_DRAG,
 };
+use crate::system_settings::WheelScrollAmount;
 use crate::util::{HiLoWord, logical_point};
 use crate::window::{
     CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
@@ -34,6 +35,26 @@ use crate::window::{
 use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+
+pub(super) fn wheel_scroll_delta(
+    shift: bool,
+    wheel_notches: f32,
+    wheel_scroll_amount: WheelScrollAmount,
+) -> ScrollDelta {
+    let along_axis = |distance| {
+        if shift {
+            point(distance, 0.0)
+        } else {
+            point(0.0, distance)
+        }
+    };
+    match wheel_scroll_amount {
+        WheelScrollAmount::Page => ScrollDelta::Pages(along_axis(wheel_notches)),
+        WheelScrollAmount::Units(units) => {
+            ScrollDelta::Lines(along_axis(wheel_notches * units as f32))
+        }
+    }
+}
 
 fn should_suppress_syschar(wparam: WPARAM, is_iconic: bool) -> bool {
     let ch = wparam.0;
@@ -361,6 +382,11 @@ impl WindowsWindowInner {
         if let Some(platform) = self.resources.platform.upgrade() {
             platform.restore_cursor_visibility();
         }
+        // Closing a window hides its HWND, which can report that the mouse left
+        // before the queued destruction runs. GPUI has already removed the window.
+        if !self.is_registered() {
+            return Some(0);
+        }
         if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
             callback(false);
             self.state
@@ -658,9 +684,8 @@ impl WindowsWindowInner {
                 .wheel_scroll_lines
                 .get(),
         };
-
-        let wheel_distance =
-            (wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_amount as f32;
+        let wheel_notches = wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
+        let delta = wheel_scroll_delta(modifiers.shift, wheel_notches, wheel_scroll_amount);
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -668,16 +693,7 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let input = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            delta: ScrollDelta::Lines(match modifiers.shift {
-                true => Point {
-                    x: wheel_distance,
-                    y: 0.0,
-                },
-                false => Point {
-                    y: wheel_distance,
-                    x: 0.0,
-                },
-            }),
+            delta,
             modifiers,
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
@@ -704,8 +720,8 @@ impl WindowsWindowInner {
             .wheel_scroll_chars
             .get();
 
-        let wheel_distance =
-            (-wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_chars as f32;
+        let wheel_notches = -wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
+        let delta = wheel_scroll_delta(true, wheel_notches, wheel_scroll_chars);
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -713,10 +729,7 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let event = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            delta: ScrollDelta::Lines(Point {
-                x: wheel_distance,
-                y: 0.0,
-            }),
+            delta,
             modifiers: current_modifiers(),
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
@@ -1066,6 +1079,11 @@ impl WindowsWindowInner {
 
     fn hit_test(&self, handle: HWND, screen: POINT) -> Option<isize> {
         if self.state.is_fullscreen() {
+            return None;
+        }
+        // Closing a window unregisters it before its queued HWND destruction runs.
+        // Calling the GPUI hit-test callback after that logs "window not found".
+        if !self.is_registered() {
             return None;
         }
 
@@ -1852,25 +1870,39 @@ where
 }
 
 fn parse_ime_composition_string(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) -> Option<Vec<u16>> {
-    unsafe {
-        let string_len = ImmGetCompositionStringW(ctx, comp_type, None, 0);
-        if string_len >= 0 {
-            let mut buffer = vec![0u8; string_len as usize + 2];
-            ImmGetCompositionStringW(
-                ctx,
-                comp_type,
-                Some(buffer.as_mut_ptr() as _),
-                string_len as _,
-            );
-            let wstring = std::slice::from_raw_parts::<u16>(
-                buffer.as_mut_ptr().cast::<u16>(),
-                string_len as usize / 2,
-            );
-            Some(wstring.to_vec())
-        } else {
-            None
-        }
+    let bytes = read_ime_composition(ctx, comp_type)?;
+    Some(utf16_from_bytes(&bytes))
+}
+
+fn read_ime_composition(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) -> Option<Vec<u8>> {
+    read_sized(|buffer| {
+        let (ptr, len) = match buffer {
+            Some(buffer) => (Some(buffer.as_mut_ptr().cast()), buffer.len() as u32),
+            None => (None, 0),
+        };
+        // SAFETY: `ptr` is either null with a length of 0, or points to `len` writable bytes
+        // that outlive the call.
+        unsafe { ImmGetCompositionStringW(ctx, comp_type, ptr, len) }
+    })
+}
+
+/// Asks `read` for a size in bytes, then calls it again with a buffer of that size.
+///
+/// `read` returns what `ImmGetCompositionStringW` does: a number of bytes, or a negative
+/// `IMM_ERROR_*` code, for which this returns `None`.
+fn read_sized(mut read: impl FnMut(Option<&mut [u8]>) -> i32) -> Option<Vec<u8>> {
+    let size = usize::try_from(read(None)).ok()?;
+    let mut bytes = vec![0; size];
+    if size > 0 {
+        let written = usize::try_from(read(Some(&mut bytes))).ok()?;
+        bytes.truncate(written);
     }
+    Some(bytes)
+}
+
+fn utf16_from_bytes(bytes: &[u8]) -> Vec<u16> {
+    let (units, _) = bytes.as_chunks();
+    units.iter().copied().map(u16::from_ne_bytes).collect()
 }
 
 #[inline]
@@ -1879,23 +1911,9 @@ fn retrieve_composition_cursor_position(ctx: HIMC) -> usize {
 }
 
 fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
-    let attrs_size = unsafe { ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0) } as usize;
-    if attrs_size == 0 {
+    let Some(attrs) = read_ime_composition(ctx, GCS_COMPATTR) else {
         return false;
-    }
-
-    let mut attrs = vec![0u8; attrs_size];
-    let result = unsafe {
-        ImmGetCompositionStringW(
-            ctx,
-            GCS_COMPATTR,
-            Some(attrs.as_mut_ptr() as *mut _),
-            attrs_size as u32,
-        )
     };
-    if result <= 0 {
-        return false;
-    }
 
     // Keep the cursor adjacent to the inserted text by only using the suggested position
     // if it's adjacent to unconverted text.
@@ -1940,10 +1958,13 @@ pub(super) fn notify_frame_changed(handle: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::hidden_titlebar_getobject_result;
+    use super::{hidden_titlebar_getobject_result, read_sized, utf16_from_bytes};
     use windows::Win32::{
         Foundation::{E_NOINTERFACE, LPARAM},
-        UI::WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
+        UI::{
+            Input::Ime::{IMM_ERROR_GENERAL, IMM_ERROR_NODATA},
+            WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
+        },
     };
 
     #[test]
@@ -1970,5 +1991,39 @@ mod tests {
         let uia_root_objid = LPARAM(-25);
         assert_eq!(hidden_titlebar_getobject_result(true, client_objid), None);
         assert_eq!(hidden_titlebar_getobject_result(true, uia_root_objid), None);
+    }
+
+    #[test]
+    fn test_ime_composition_errors_are_not_sizes() {
+        for error in [IMM_ERROR_NODATA, IMM_ERROR_GENERAL] {
+            assert_eq!(read_sized(|_| error), None);
+            assert_eq!(
+                read_sized(|buffer| if buffer.is_some() { error } else { 4 }),
+                None
+            );
+        }
+
+        // An empty composition is still reported, so that it clears the marked text.
+        assert_eq!(read_sized(|_| 0), Some(Vec::new()));
+    }
+
+    #[test]
+    fn test_ime_composition_keeps_only_the_bytes_written() {
+        let read = read_sized(|buffer| {
+            let Some(buffer) = buffer else {
+                return 6;
+            };
+            buffer[..2].copy_from_slice(&[1, 2]);
+            2
+        });
+        assert_eq!(read, Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn test_ime_composition_text_decodes_from_unaligned_bytes() {
+        let mut bytes = vec![0xff];
+        bytes.extend("にほ".encode_utf16().flat_map(u16::to_ne_bytes));
+        let text = utf16_from_bytes(&bytes[1..]);
+        assert_eq!(String::from_utf16(&text).unwrap(), "にほ");
     }
 }

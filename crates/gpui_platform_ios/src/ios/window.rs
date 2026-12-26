@@ -727,6 +727,9 @@ impl IosWindowState {
     pub(super) fn notify_active_status_change(&self, is_active: bool) {
         log::info!("GPUI iOS: Window active status changed to: {}", is_active);
 
+        // Hover follows activation. Update it first so activation observers see both change.
+        self.hover_status_callback
+            .with(|callback| callback(is_active));
         self.active_status_callback
             .with(|callback| callback(is_active));
     }
@@ -923,8 +926,8 @@ impl PlatformWindow for IosWindow {
     }
 
     fn is_hovered(&self) -> bool {
-        // Hover isn't really applicable on iOS
-        false
+        // The backend doesn't track the pointer, so hover follows activation.
+        self.is_active()
     }
 
     fn set_title(&mut self, _title: &str) {
@@ -1002,6 +1005,11 @@ impl PlatformWindow for IosWindow {
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         self.renderer.lock().draw(scene);
         gpui::DrawOutcome::Presented
+    }
+
+    #[cfg(feature = "test-support")]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
+        self.renderer.lock().render_to_image(scene)
     }
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {

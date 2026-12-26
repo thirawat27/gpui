@@ -9,7 +9,8 @@ For the macOS `VisualTestAppContext`, see [native visual tests](#visual-test-app
 
 Import `gpui::prelude::*` or bring the extension traits you need into scope:
 
-- `gpui::TestBackgroundExecutorExt` for clock and scheduler controls.
+- `gpui::TestBackgroundExecutorExt` for scheduler controls such as
+  `allow_parking`.
 - `gpui::TestForegroundExecutorExt` for `block_test` on native platforms.
 - `gpui::TestEntityExt` for `next_event`, `next_notification` and `condition`
   on entities.
@@ -32,5 +33,5 @@ let peer = gpui::TestAppContext::builder()
     .build();
 ```
 
-`run_test` and `run_test_once` pass `Arc<gpui_scheduler::TestScheduler>`
-directly to the test function.
+`run_test` and `run_test_once` pass a
+[`gpui_scheduler::TestRuntime`](#test-runtime) to the test function.

@@ -6,7 +6,7 @@ to application quit observers or Rust ownership.
 
 `#[gpui::test]` and `#[gpui::property_test]` request shutdown and drive the
 scheduler for the apps they supply when the test returns. Dropping a context
-only releases ownership. It does not request shutdown or run the scheduler.
+does not request shutdown or run the scheduler.
 
 For apps you create with `TestAppContext::single()`, `TestAppContext::builder().build()` or
 `cx.new_app()`, keep the context alive while processing the quit request.

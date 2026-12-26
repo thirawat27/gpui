@@ -4,12 +4,12 @@ use gpui::{
     Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult, GestureTuning,
     Image, ImageFormat, Instant, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, NavigationDirection, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent,
-    ScrollSource, TouchEvent, TouchPhase, point, px,
+    MouseUpEvent, NavigationDirection, Pixels, PlatformInput, Point, ScrollEvent, ScrollSource,
+    TouchEvent, TouchPhase, point, px,
 };
 use wasm_bindgen::prelude::*;
 
-use crate::event_translation::keystroke_modifiers;
+use crate::event_translation::{keystroke_modifiers, wheel_scroll_delta};
 use crate::ime_mirror::ImeMirror;
 use crate::window::WebWindowInner;
 
@@ -638,15 +638,11 @@ impl WebWindowInner {
             let position = mouse_position_in_element(mouse_event);
             let modifiers = modifiers_from_wheel_event(mouse_event, this.is_mac);
 
-            let delta_mode = event.delta_mode();
-            let delta = if delta_mode == 1 {
-                ScrollDelta::Lines(point(-event.delta_x() as f32, -event.delta_y() as f32))
-            } else {
-                ScrollDelta::Pixels(point(
-                    px(-event.delta_x() as f32),
-                    px(-event.delta_y() as f32),
-                ))
-            };
+            let delta = wheel_scroll_delta(
+                event.delta_mode(),
+                event.delta_x() as f32,
+                event.delta_y() as f32,
+            );
 
             {
                 let mut current_state = this.state.borrow_mut();
@@ -1025,7 +1021,7 @@ impl WebWindowInner {
     }
 
     /// Paste is delivered through the DOM `paste` event rather than
-    /// `Platform::read_from_clipboard`: the browser's asynchronous clipboard
+    /// `Platform::read_clipboard`: the browser's asynchronous clipboard
     /// read API cannot fit that synchronous signature, while `ClipboardEvent`
     /// exposes `clipboardData` synchronously inside the event. It fires for
     /// any browser-initiated paste (keyboard, menu bar, context menu).

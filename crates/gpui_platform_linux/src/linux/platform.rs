@@ -25,14 +25,14 @@ use gpui_util::{ResultExt as _, new_std_command};
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
 use crate::linux::{
-    Backend, DisplayConnection, HeadlessConnection, LinuxDispatcher, PriorityQueueCalloopReceiver,
-    select_backend,
+    Backend, DisplayConnection, LinuxDispatcher, PriorityQueueCalloopReceiver, select_backend,
 };
 use gpui::{
-    ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, CursorStyle,
-    ForegroundExecutor, GraphicalEnvironment, PathPromptOptions, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant,
-    Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind,
+    CursorStyle, ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, PathPromptOptions,
+    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow,
+    PowerMode, Result, RunnableVariant, Task, WindowAppearance, WindowButtonLayout, WindowParams,
+    WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{BackgroundExecutor, Pixels, Point, px};
@@ -78,7 +78,7 @@ pub(crate) enum SystemPowerEvent {
 }
 
 pub(crate) type LinuxTextSystem = cfg_select! {
-    any(feature = "wayland", feature = "x11") => crate::linux::CosmicTextSystem,
+    feature = "text-system" => crate::linux::CosmicTextSystem,
     _ => gpui::NoopTextSystem,
 };
 
@@ -124,7 +124,7 @@ impl LinuxCommon {
         let (power_sender, power_receiver) = calloop::channel::channel();
 
         let text_system = Arc::new(cfg_select! {
-            any(feature = "wayland", feature = "x11") => LinuxTextSystem::new("IBM Plex Sans"),
+            feature = "text-system" => LinuxTextSystem::new("IBM Plex Sans"),
             _ => LinuxTextSystem::new(),
         });
 
@@ -315,6 +315,12 @@ struct StartupEnvironment {
     wayland_socket: Option<std::os::unix::net::UnixStream>,
 }
 
+fn headless_connection(common: &RefCell<LinuxCommon>) -> DisplayConnection {
+    DisplayConnection::Headless(HeadlessWindows::new(
+        common.borrow().foreground_executor.clone(),
+    ))
+}
+
 impl LinuxPlatform {
     /// Creates the platform, headless until `run` connects it in its initial mode.
     pub(crate) fn new(allowed_modes: WindowingModes) -> Self {
@@ -327,6 +333,7 @@ impl LinuxPlatform {
         let event_loop = EventLoop::try_new().expect("failed to create Linux event loop");
         let (common, main_receiver, power_receiver) = LinuxCommon::new(event_loop.get_signal());
         let common = Rc::new(RefCell::new(common));
+        let connection = headless_connection(&common);
         let loop_handle = event_loop.handle();
         LinuxCommon::register_sources(&common, &loop_handle, main_receiver, power_receiver)
             .expect("failed to register Linux event sources");
@@ -334,7 +341,7 @@ impl LinuxPlatform {
             common,
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
-            connection: RefCell::new(DisplayConnection::Headless(HeadlessConnection::new())),
+            connection: RefCell::new(connection),
             clipboard_image_preferences: RefCell::default(),
             allowed_modes,
             initial_windowing: RefCell::new(None),
@@ -342,6 +349,19 @@ impl LinuxPlatform {
             pending_mode: RefCell::new(None),
             transition_waiter: RefCell::new(None),
         }
+    }
+
+    /// Creates a platform that is already connected to the display server the process
+    /// environment names, for opening windows without calling `run`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the environment names no supported display server or it can't be reached.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn connected_for_visual_test() -> Self {
+        let platform = Self::new(WindowingModes::WAYLAND | WindowingModes::X11);
+        platform.connect_initially();
+        platform
     }
 
     /// Connects in the initial mode, before the app finishes launching.
@@ -480,7 +500,7 @@ impl LinuxPlatform {
         } else {
             match mode {
                 WindowingRequest::Headless => {
-                    self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new()));
+                    self.replace_connection(headless_connection(&self.common));
                     Ok(())
                 }
                 WindowingRequest::Windowed(environment) => {
@@ -552,7 +572,7 @@ impl LinuxPlatform {
 
 impl Drop for LinuxPlatform {
     fn drop(&mut self) {
-        self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new()));
+        self.replace_connection(headless_connection(&self.common));
         #[cfg(feature = "x11")]
         crate::linux::wait_for_clipboard_handovers();
     }
@@ -667,6 +687,10 @@ impl Platform for LinuxPlatform {
         crate::linux::wait_for_clipboard_handovers();
     }
 
+    fn quits_after_last_window_by_default(&self) -> bool {
+        true
+    }
+
     fn quit(&self) {
         self.with_common(|common| common.signal.stop());
     }
@@ -769,7 +793,14 @@ impl Platform for LinuxPlatform {
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         let window_bounds = options.window_bounds;
-        let window = self.connection.borrow().open_window(handle, options)?;
+        let appearance = self.window_appearance();
+        let connection = self.connection.borrow();
+        let window = connection.open_window(handle, options, appearance)?;
+        if connection.is_headless() {
+            // Headless windows open in the requested state.
+            return Ok(window);
+        }
+        drop(connection);
         match window_bounds {
             gpui::WindowBounds::Maximized(_) => window.zoom(),
             gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
@@ -1099,12 +1130,8 @@ impl Platform for LinuxPlatform {
         Task::ready(Err(anyhow!("register_url_scheme unimplemented")))
     }
 
-    fn write_to_primary(&self, item: ClipboardItem) {
-        self.connection.borrow().write_to_primary(item)
-    }
-
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.connection.borrow().write_to_clipboard(item)
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        self.connection.borrow().write_clipboard(kind, item)
     }
 
     fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
@@ -1115,16 +1142,10 @@ impl Platform for LinuxPlatform {
         }
     }
 
-    fn read_from_primary(&self) -> Option<ClipboardItem> {
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
         self.connection
             .borrow()
-            .read_from_primary(&self.clipboard_image_preferences.borrow())
-    }
-
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.connection
-            .borrow()
-            .read_from_clipboard(&self.clipboard_image_preferences.borrow())
+            .read_clipboard(kind, &self.clipboard_image_preferences.borrow())
     }
 
     fn add_recent_document(&self, _path: &Path) {}
@@ -1407,9 +1428,9 @@ fn guess_ascii(keycode: Keycode, shift: bool) -> Option<char> {
         (57, _) => 'n',
         (58, _) => 'm',
         (59, false) => ',',
-        (59, true) => '>',
+        (59, true) => '<',
         (60, false) => '.',
-        (60, true) => '<',
+        (60, true) => '>',
         (61, false) => '/',
         (61, true) => '?',
 
@@ -1533,9 +1554,11 @@ pub(super) fn keystroke_from_xkb(
         }
     }
 
-    // Ignore control characters (and DEL) for the purposes of key_char
-    let key_char =
-        (key_utf32 >= 32 && key_utf32 != 127 && !key_utf8.is_empty()).then_some(key_utf8);
+    // Ignore control characters (and DEL) for the purposes of key_char. AltGr is a separate
+    // modifier here, so ctrl-alt is always a shortcut and types nothing.
+    let types_text = !(modifiers.control && modifiers.alt);
+    let key_char = (types_text && key_utf32 >= 32 && key_utf32 != 127 && !key_utf8.is_empty())
+        .then_some(key_utf8);
 
     gpui::Keystroke {
         modifiers,
@@ -1775,6 +1798,77 @@ mod tests {
         );
     }
 
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    fn xkb_state(layout: &str, shift: bool) -> State {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            "",
+            "pc105",
+            layout,
+            "",
+            None,
+            xkb::COMPILE_NO_FLAGS,
+        )
+        .expect("test keymap should compile");
+        let mut state = State::new(&keymap);
+        if shift {
+            let shift = keymap.mod_get_index(xkb::MOD_NAME_SHIFT);
+            state.update_mask(1 << shift, 0, 0, 0, 0, 0);
+        }
+        state
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn non_latin_layout_maps_shifted_comma_and_period_to_angle_brackets() {
+        let state = xkb_state("ru", true);
+        for (key_name, key, key_char) in [("AB08", "<", "Б"), ("AB09", ">", "Ю")] {
+            let keycode = state.get_keymap().key_by_name(key_name).unwrap();
+            let keystroke = keystroke_from_xkb(&state, modifiers_from_xkb(&state), keycode);
+            assert_eq!(keystroke.key, key);
+            assert_eq!(keystroke.key_char.as_deref(), Some(key_char));
+        }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn control_shortcuts_report_non_ascii_characters_unless_alt_is_held() {
+        let state = xkb_state("de", false);
+        let keycode = state.get_keymap().key_by_name("AC10").unwrap();
+        for (modifiers, key_char) in [
+            (gpui::Modifiers::control(), Some("ö")),
+            (gpui::Modifiers::alt(), Some("ö")),
+            (
+                gpui::Modifiers {
+                    control: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                None,
+            ),
+        ] {
+            let keystroke = keystroke_from_xkb(&state, modifiers, keycode);
+            assert_eq!(keystroke.key, ";");
+            assert_eq!(keystroke.modifiers, modifiers);
+            assert_eq!(keystroke.key_char.as_deref(), key_char, "{modifiers:?}");
+        }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn guess_ascii_matches_the_us_layout() {
+        for shift in [false, true] {
+            let state = xkb_state("us", shift);
+            for keycode in (0..=255).map(Keycode::new) {
+                if let Some(guess) = guess_ascii(keycode, shift) {
+                    let keystroke = keystroke_from_xkb(&state, modifiers_from_xkb(&state), keycode);
+                    assert_eq!(keystroke.key, guess.to_string(), "{keycode:?} {shift}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_is_within_click_distance() {
         let zero = Point::new(px(0.0), px(0.0));
@@ -1798,7 +1892,7 @@ mod tests {
         use super::super::await_idle_sleep_prevention;
         use anyhow::{Result, anyhow};
         use futures::channel::oneshot;
-        use gpui::{ActivityGuard, TestAppContext, TestBackgroundExecutorExt as _};
+        use gpui::{ActivityGuard, TestAppContext};
         use std::{
             sync::{
                 Arc,
@@ -1858,12 +1952,10 @@ mod tests {
                 async move { await_idle_sleep_prevention(guard_rx, &executor).await }
             });
             cx.run_until_parked();
-            cx.background_executor()
-                .advance_clock(Duration::from_secs(9));
+            cx.advance_clock(Duration::from_secs(9));
             cx.run_until_parked();
             assert!(!guard_tx.is_canceled());
-            cx.background_executor()
-                .advance_clock(Duration::from_secs(1));
+            cx.advance_clock(Duration::from_secs(1));
             assert_eq!(
                 task.await
                     .err()

@@ -646,7 +646,7 @@ mod tests {
                 animations,
             }
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         (rendered_deltas, window)
     }
 
@@ -661,7 +661,7 @@ mod tests {
             .expect_window((*window).into())
             .simulate_scheduled_frame();
         assert!(delivered || callback_count == 0);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         callback_count
     }
     // Before parent-animation-element, using .with_animation
@@ -723,7 +723,7 @@ mod tests {
             .unwrap();
         cx.run_frame();
 
-        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.advance_clock(Duration::from_millis(50));
         assert!(simulate_next_frame(&window, cx) > 0);
         let value_before_retargeting = *rendered_values.borrow().last().unwrap();
         assert!(value_before_retargeting > px(0.0));
@@ -737,7 +737,7 @@ mod tests {
             .unwrap();
         cx.run_frame();
 
-        cx.executor().advance_clock(Duration::from_millis(5));
+        cx.advance_clock(Duration::from_millis(5));
         assert!(simulate_next_frame(&window, cx) > 0);
         let value_after_retargeting = *rendered_values.borrow().last().unwrap();
         assert!(value_after_retargeting > value_before_retargeting);
@@ -764,7 +764,7 @@ mod tests {
             })
             .unwrap();
         cx.run_frame();
-        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.advance_clock(Duration::from_millis(50));
         assert!(simulate_next_frame(&window, cx) > 0);
 
         window
@@ -777,7 +777,7 @@ mod tests {
         assert!(simulate_next_frame(&window, cx) > 0);
         let paused_value = *rendered_values.borrow().last().unwrap();
 
-        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.advance_clock(Duration::from_millis(500));
         assert_eq!(simulate_next_frame(&window, cx), 0);
         assert_eq!(*rendered_values.borrow().last().unwrap(), paused_value);
 
@@ -788,7 +788,7 @@ mod tests {
             })
             .unwrap();
         cx.run_frame();
-        cx.executor().advance_clock(Duration::from_millis(5));
+        cx.advance_clock(Duration::from_millis(5));
         assert!(simulate_next_frame(&window, cx) > 0);
         assert!(*rendered_values.borrow().last().unwrap() > paused_value);
     }
@@ -814,7 +814,7 @@ mod tests {
             })
             .unwrap();
         cx.run_frame();
-        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.advance_clock(Duration::from_millis(50));
         assert!(simulate_next_frame(&window, cx) > 0);
 
         window
@@ -827,7 +827,7 @@ mod tests {
         assert!(simulate_next_frame(&window, cx) > 0);
         let stopped_value = *rendered_values.borrow().last().unwrap();
 
-        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.advance_clock(Duration::from_millis(500));
         assert_eq!(simulate_next_frame(&window, cx), 0);
         assert_eq!(*rendered_values.borrow().last().unwrap(), stopped_value);
 
@@ -855,10 +855,10 @@ mod tests {
                 rendered_values,
             }
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(*rendered_values.borrow(), vec![px(20.0)]);
 
-        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.advance_clock(Duration::from_millis(50));
         assert!(simulate_next_frame(&window, cx) > 0);
         assert!(*rendered_values.borrow().last().unwrap() > px(20.0));
 
@@ -939,11 +939,11 @@ mod tests {
         assert_eq!(simulate_next_frame(&window, cx), 0);
         assert_deltas_approx_eq(&[0.0]);
 
-        cx.executor().advance_clock(Duration::from_millis(105));
+        cx.advance_clock(Duration::from_millis(105));
         cx.run_frame();
         assert_deltas_approx_eq(&[0.0, 0.105]);
 
-        cx.executor().advance_clock(Duration::from_millis(105));
+        cx.advance_clock(Duration::from_millis(105));
         cx.run_frame();
         assert_deltas_approx_eq(&[0.0, 0.105, 0.21]);
     }
@@ -954,12 +954,12 @@ mod tests {
         let chain = [0.5, 2.0].map(|max_fps| one_second().with_max_fps(max_fps));
         let (deltas, window) = open_test_window_with_animations(cx, chain.to_vec());
         // The first animation finishes on a render that its cap didn't schedule.
-        cx.executor().advance_clock(Duration::from_millis(1750));
+        cx.advance_clock(Duration::from_millis(1750));
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
         cx.run_frame();
         // The second starts on the next frame, and its cap counts from there.
         assert_eq!(simulate_next_frame(&window, cx), 1);
-        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.advance_clock(Duration::from_millis(500));
         cx.run_frame();
         assert_eq!(*deltas.borrow(), [0.0, 1.0, 0.0, 0.5]);
     }
@@ -970,19 +970,19 @@ mod tests {
         let (deltas, window) = open_test_window_with_animations(cx, capped(0.1));
 
         // Four renders a second from 250 ms on must not wait for the ten-second one.
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.advance_clock(Duration::from_millis(250));
         window
             .update(cx, |view, _, _| view.animations = capped(4.0))
             .unwrap();
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
         cx.run_frame();
-        cx.executor().advance_clock(Duration::from_millis(125));
+        cx.advance_clock(Duration::from_millis(125));
         // Rendering again before the next capped render neither moves it nor adds another.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
         cx.run_frame();
-        cx.executor().advance_clock(Duration::from_millis(125));
+        cx.advance_clock(Duration::from_millis(125));
         cx.run_frame();
-        cx.executor().advance_clock(Duration::from_millis(125));
+        cx.advance_clock(Duration::from_millis(125));
         cx.run_frame();
         assert_eq!(*deltas.borrow(), [0.0, 0.25, 0.375, 0.5]);
     }
@@ -992,7 +992,7 @@ mod tests {
         // Mount 30 ms into a step, after months on the shared clock. A seventh of a
         // second isn't a whole number of nanoseconds, and floats misplace its steps.
         let uptime = Duration::from_secs(300 * 24 * 60 * 60) + Duration::from_millis(30);
-        cx.executor().advance_clock(uptime);
+        cx.advance_clock(uptime);
         let sevenths = one_second().repeat_synced().with_steps(7);
         let (rendered_deltas, window) = open_test_window_with_animations(cx, vec![sevenths]);
         assert_eq!(simulate_next_frame(&window, cx), 0);
@@ -1001,7 +1001,7 @@ mod tests {
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
         cx.run_frame();
         for _ in 0..7 {
-            cx.executor().advance_clock(Duration::from_secs(1) / 7);
+            cx.advance_clock(Duration::from_secs(1) / 7);
             cx.run_frame();
         }
         let steps = [0, 0, 1, 2, 3, 4, 5, 6, 0].map(|step| step as f32 / 7.0);
@@ -1019,7 +1019,7 @@ mod tests {
             open_test_window_with_animations(cx, vec![quarters.repeat()]);
 
         for step in 1..=6 {
-            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.advance_clock(Duration::from_millis(250));
             if step <= 4 {
                 simulate_next_frame(&window, cx);
             }
@@ -1039,7 +1039,7 @@ mod tests {
         let (rendered_deltas, window) = open_test_window_with_animations(cx, slow);
 
         // Ten steps a second from 100 ms on must not wait for the one-second step.
-        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.advance_clock(Duration::from_millis(100));
         let fast = vec![one_second().repeat().with_steps(10)];
         window
             .update(cx, |view, _, cx| {
@@ -1048,12 +1048,12 @@ mod tests {
             })
             .unwrap();
         cx.run_frame();
-        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.advance_clock(Duration::from_millis(100));
         cx.run_frame();
         // Rendering again within the new step doesn't schedule the next one twice.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
         cx.run_frame();
-        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.advance_clock(Duration::from_millis(100));
         cx.run_frame();
         assert_eq!(*rendered_deltas.borrow(), [0.0, 0.1, 0.2, 0.2, 0.3]);
     }
@@ -1062,10 +1062,10 @@ mod tests {
     fn test_chain_can_get_shorter_after_a_hand_off(cx: &mut TestAppContext) {
         let chain = vec![one_second(), one_second()];
         let (rendered_deltas, window) = open_test_window_with_animations(cx, chain);
-        cx.executor().advance_clock(Duration::from_millis(1500));
+        cx.advance_clock(Duration::from_millis(1500));
         assert_eq!(simulate_next_frame(&window, cx), 1);
 
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.advance_clock(Duration::from_millis(250));
         window
             .update(cx, |view, _, cx| {
                 view.animations = vec![one_second()];
@@ -1091,7 +1091,7 @@ mod tests {
             assert_eq!(*rendered_deltas.borrow(), [expected]);
             assert_eq!(simulate_next_frame(&window, cx), 0);
 
-            cx.executor().advance_clock(Duration::from_millis(105));
+            cx.advance_clock(Duration::from_millis(105));
             cx.run_frame();
             assert_eq!(*rendered_deltas.borrow(), [expected]);
         }
@@ -1106,7 +1106,7 @@ mod tests {
         assert_eq!(*rendered_deltas.borrow(), vec![1.0]);
 
         assert!(simulate_next_frame(&window, cx) > 0);
-        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.advance_clock(Duration::from_millis(500));
         assert!(simulate_next_frame(&window, cx) > 0);
         assert_eq!(*rendered_deltas.borrow(), vec![1.0, 0.0, 0.5]);
     }
@@ -1124,11 +1124,11 @@ mod tests {
                 second_deltas,
             }
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_eq!(*first_deltas.borrow(), vec![0.0]);
 
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.advance_clock(Duration::from_millis(250));
         simulate_next_frame(&window, cx);
         assert_eq!(*first_deltas.borrow(), vec![0.0, 0.25]);
 
@@ -1141,7 +1141,7 @@ mod tests {
             })
             .unwrap();
         cx.run_frame();
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.advance_clock(Duration::from_millis(250));
         simulate_next_frame(&window, cx);
 
         assert_eq!(*second_deltas.borrow().last().unwrap(), 0.5);
@@ -1152,14 +1152,13 @@ mod tests {
         assert!(second_deltas.borrow().iter().all(|delta| *delta > 0.0));
 
         // The phase wraps around each full cycle.
-        cx.executor().advance_clock(Duration::from_millis(2250));
+        cx.advance_clock(Duration::from_millis(2250));
         simulate_next_frame(&window, cx);
         assert_eq!(*first_deltas.borrow().last().unwrap(), 0.75);
 
         // Sub-second precision survives months of uptime: converting the raw
         // elapsed time to f32 would round 0.25 away entirely.
-        cx.executor()
-            .advance_clock(Duration::from_secs(300 * 24 * 60 * 60) + Duration::from_millis(500));
+        cx.advance_clock(Duration::from_secs(300 * 24 * 60 * 60) + Duration::from_millis(500));
         simulate_next_frame(&window, cx);
         assert_eq!(*first_deltas.borrow().last().unwrap(), 0.25);
     }

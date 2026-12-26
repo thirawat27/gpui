@@ -10,10 +10,10 @@ macos-frames = { max-threads = 1 }
 
 [[profile.default.overrides]]
 platform = "cfg(windows)"
-filter = "package(gpui_platform_windows) | (package(=gpui_platform) & (binary(=native) | binary(=lifecycle)))"
+filter = "package(gpui_platform_windows) | (package(=gpui_platform) & (binary(=native) | binary(=lifecycle) | binary(=visual)))"
 test-group = "windows-desktop"
 
 [[profile.default.overrides]]
 platform = "cfg(target_os = \"macos\")"
-filter = "(package(=gpui_platform) | package(=gpui_platform_macos)) & (binary(=lifecycle) | binary(=native))"
+filter = "(package(=gpui_platform) | package(=gpui_platform_macos)) & (binary(=lifecycle) | binary(=native) | binary(=visual))"
 test-group = "macos-frames"

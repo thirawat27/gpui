@@ -1,7 +1,7 @@
-use anyhow::{Context as _, Result};
-pub use gpui_macros::Action;
-use gpui_util::collections::{FxHashMap, TypeIdHashMap};
 pub use no_action::{NoAction, Unbind, is_no_action, is_unbind};
+
+use anyhow::{Context as _, Result};
+use gpui_util::collections::{FxHashMap, TypeIdHashMap};
 use serde_json::json;
 use std::{
     any::{Any, TypeId},

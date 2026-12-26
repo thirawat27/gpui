@@ -4,7 +4,7 @@ use anyhow::Result;
 use gpui::{
     AnyView, AnyWindowHandle, App, AppContext as _, Context, Entity, Hsla, Keystroke, Modifiers,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, Size,
-    TestAppContext, TestBackgroundExecutorExt as _, Window, rgb,
+    TestAppContext, Window, rgb,
 };
 
 /// Every scale factor a scene can render at. 1.25 and 1.5 are common on Windows, and the
@@ -368,7 +368,7 @@ impl FrameContext<'_> {
 
     /// Advances the clock that animations read.
     pub fn advance_clock(&mut self, duration: Duration) {
-        self.cx.background_executor().advance_clock(duration);
+        self.cx.advance_clock(duration);
         self.cx.run_until_parked_with_frame();
     }
 

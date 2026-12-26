@@ -61,6 +61,11 @@ pub struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
     /// Absent only for a platform created headless. These resources survive GPU detachment.
     window_resources: Option<Rc<WindowResources>>,
+    /// Opens windows while the app has chosen to be headless.
+    headless_windows: HeadlessWindows,
+    /// Why the app started headless despite asking for windows. Opening one fails with this
+    /// until the app chooses a mode that works.
+    windowing_unavailable: RefCell<Option<String>>,
     /// The windowing mode to start in, applied when `run` starts. Windowed when unset.
     initial_windowing: RefCell<Option<WindowingRequest>>,
     // The below members will never change throughout the entire lifecycle of the app.
@@ -196,6 +201,16 @@ impl WindowsPlatform {
         Self::create(headless)
     }
 
+    /// Creates a platform for [`VisualTestAppContext`], with graphics already initialized so that
+    /// windows can open without calling [`Platform::run`].
+    #[cfg(feature = "test-support")]
+    pub fn connected_for_visual_test() -> Result<Self> {
+        let platform = Self::new(false)?;
+        check_can_show_windows(&GraphicalEnvironment::detect())?;
+        platform.attach_gpu()?;
+        Ok(platform)
+    }
+
     /// Runs the native message loop for hidden test windows without a GPU or vsync.
     #[cfg(test)]
     pub(crate) fn for_window_tests() -> Result<Self> {
@@ -228,13 +243,8 @@ impl WindowsPlatform {
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
-        // A platform that can become windowed needs the real text system from the start: the app
-        // keeps the one it's created with.
-        let text_system: Arc<dyn PlatformTextSystem> = if !headless {
-            Arc::new(DirectWriteTextSystem::new().context("Error creating DirectWriteTextSystem")?)
-        } else {
-            Arc::new(gpui::NoopTextSystem::new())
-        };
+        let text_system: Arc<dyn PlatformTextSystem> =
+            Arc::new(DirectWriteTextSystem::new().context("Error creating DirectWriteTextSystem")?);
 
         let validation_number = if usize::BITS == 64 {
             rand::random::<u64>() as usize
@@ -296,6 +306,8 @@ impl WindowsPlatform {
             inner,
             handle,
             window_resources,
+            headless_windows: HeadlessWindows::new(foreground_executor.clone()),
+            windowing_unavailable: RefCell::new(None),
             initial_windowing: RefCell::new(None),
             foreground_executor,
             text_system,
@@ -373,6 +385,7 @@ impl WindowsPlatform {
         };
         if let Err(error) = check_can_show_windows(&environment) {
             log::info!("starting headless: {error:#}");
+            *self.windowing_unavailable.borrow_mut() = Some(format!("{error:#}"));
             return;
         }
         self.attach_gpu()
@@ -436,9 +449,9 @@ impl WindowsPlatform {
     }
 }
 
-fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
-    // `Start-Process` accepts a single native command line, so quote each argument according to
-    // the Windows argv parsing rules before passing the complete string through the environment.
+/// Joins arguments into a single native command line, quoting each one according to the Windows argv
+/// parsing rules.
+pub(crate) fn encode_arguments(arguments: &[impl AsRef<OsStr>]) -> OsString {
     let mut encoded = Vec::new();
 
     for (index, argument) in arguments.iter().enumerate() {
@@ -448,7 +461,7 @@ fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
         encoded.push(b'"' as u16);
 
         let mut backslash_count = 0;
-        for code_unit in argument.encode_wide() {
+        for code_unit in argument.as_ref().encode_wide() {
             if code_unit == b'\\' as u16 {
                 backslash_count += 1;
             } else {
@@ -559,6 +572,10 @@ impl Platform for WindowsPlatform {
         self.inner.shutdown();
     }
 
+    fn quits_after_last_window_by_default(&self) -> bool {
+        true
+    }
+
     fn quit(&self) {
         if self.inner.shutting_down.get() {
             return;
@@ -580,15 +597,19 @@ impl Platform for WindowsPlatform {
         }
         let windowed = self.is_windowed();
         Task::ready(match request {
-            WindowingRequest::Headless if !windowed => Err(anyhow!("already headless")),
+            WindowingRequest::Headless if !windowed => self
+                .windowing_unavailable
+                .take()
+                .map(drop)
+                .context("already headless"),
             WindowingRequest::Headless => {
                 self.detach_gpu();
                 Ok(())
             }
             WindowingRequest::Windowed(_) if windowed => Err(anyhow!("already windowed")),
-            WindowingRequest::Windowed(environment) => {
-                check_can_show_windows(&environment).and_then(|()| self.attach_gpu())
-            }
+            WindowingRequest::Windowed(environment) => check_can_show_windows(&environment)
+                .and_then(|()| self.attach_gpu())
+                .map(|()| drop(self.windowing_unavailable.take())),
         })
     }
 
@@ -636,7 +657,8 @@ impl Platform for WindowsPlatform {
         self.foreground_executor
             .spawn(async move {
                 let mut command = new_std_command(powershell);
-                let arguments = encode_restart_arguments(&arguments);
+                // `Start-Process` accepts a single native command line.
+                let arguments = encode_arguments(&arguments);
                 command
                     .arg("-command")
                     .arg(script)
@@ -688,6 +710,10 @@ impl Platform for WindowsPlatform {
     }
 
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
+        // Headless windows have no native order.
+        if !self.is_windowed() {
+            return None;
+        }
         Some(
             self.inner
                 .windows
@@ -730,17 +756,19 @@ impl Platform for WindowsPlatform {
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
         anyhow::ensure!(!self.inner.shutting_down.get(), "app is quitting");
-        let graphics = self
-            .inner
-            .state
-            .graphics
-            .borrow()
-            .clone()
-            .context("cannot open windows while headless")?;
+        let graphics = self.inner.state.graphics.borrow().clone();
+        let Some(graphics) = graphics else {
+            if let Some(reason) = &*self.windowing_unavailable.borrow() {
+                return Err(anyhow!("cannot open windows: {reason}"));
+            }
+            return Ok(self
+                .headless_windows
+                .open(options, self.window_appearance()));
+        };
         let resources = self
             .window_resources
             .as_ref()
-            .context("cannot open windows while headless")?;
+            .context("windowed platform has no window resources")?;
         resources.open(handle, options, graphics)
     }
 
@@ -991,12 +1019,16 @@ impl Platform for WindowsPlatform {
         should_auto_hide_scrollbars().log_err().unwrap_or(false)
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        write_to_clipboard(self.handle, item);
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        match kind {
+            ClipboardKind::Standard => write_to_clipboard(self.handle, item),
+        }
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.inner.read_from_clipboard()
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        match kind {
+            ClipboardKind::Standard => self.inner.read_from_clipboard(),
+        }
     }
 
     fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
@@ -1854,7 +1886,7 @@ mod tests {
     };
     use windows::core::{PCWSTR, PWSTR};
 
-    use super::{credential_target_name, encode_restart_arguments, username_and_password};
+    use super::{credential_target_name, encode_arguments, username_and_password};
 
     #[test]
     fn debug_state_without_window_resources() -> anyhow::Result<()> {
@@ -1870,6 +1902,48 @@ mod tests {
         let _graphics = platform.inner.state.graphics.borrow_mut();
         assert!(platform.debug_state()["graphics_available"].is_null());
         Ok(())
+    }
+
+    /// Starting in another session fails like starting over SSH, without needing either.
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn windows_open_headless_only_when_the_app_chose_it() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use gpui::{
+            AppContext as _, Application, Empty, GraphicalEnvironment, Platform, WindowOptions,
+            WindowingRequest,
+        };
+        use std::{cell::RefCell, rc::Rc};
+        use windows::Win32::UI::WindowsAndMessaging::PostQuitMessage;
+
+        let platform = Rc::new(super::WindowsPlatform::new(false)?);
+        platform.set_initial_windowing(WindowingRequest::Windowed(GraphicalEnvironment {
+            session_id: Some(u32::MAX),
+        }));
+        let outcome = Rc::new(RefCell::new(None));
+        Application::with_platform(platform).run({
+            let outcome = outcome.clone();
+            move |cx| {
+                cx.spawn(async move |cx| {
+                    let options = WindowOptions::default;
+                    let fallback = cx.open_window(options(), |_, cx| cx.new(|_| Empty)).await;
+                    let accept = cx
+                        .update(|cx| cx.request_windowing(WindowingRequest::Headless))
+                        .await;
+                    let chosen = cx.open_window(options(), |_, cx| cx.new(|_| Empty)).await;
+                    *outcome.borrow_mut() = Some((fallback.map(drop), accept, chosen.map(drop)));
+                    // SAFETY: This is the test's own UI thread.
+                    unsafe { PostQuitMessage(0) };
+                })
+                .detach();
+            }
+        });
+
+        let (fallback, accept, chosen) = outcome.take().context("launch task did not run")?;
+        let error = fallback.expect_err("the app asked for windows that can be seen");
+        assert!(format!("{error:#}").contains("can only be shown in this process's session"));
+        accept.context("choosing headless mode after the fallback")?;
+        chosen.context("opening a window in the chosen headless mode")
     }
 
     #[test]
@@ -2360,17 +2434,17 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_restart_arguments() {
-        assert_eq!(encode_restart_arguments(&[]), OsStr::new(""));
+    fn test_encode_arguments() {
+        assert_eq!(encode_arguments(&[] as &[OsString]), OsStr::new(""));
         assert_eq!(
-            encode_restart_arguments(&[
+            encode_arguments(&[
                 OsString::from("--user-data-dir"),
                 OsString::from(r"C:\App Data"),
             ]),
             OsStr::new(r#""--user-data-dir" "C:\App Data""#)
         );
         assert_eq!(
-            encode_restart_arguments(&[OsString::from(r"C:\")]),
+            encode_arguments(&[OsString::from(r"C:\")]),
             OsStr::new(r#""C:\\""#)
         );
     }

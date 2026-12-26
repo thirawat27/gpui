@@ -89,7 +89,13 @@ classify() {
         crates/gpui_platform/tests/native/runner.rs | crates/gpui_platform/tests/desktop/*)
             natives
             linux=true
-            test_crates+=(gpui_platform_macos)
+            test_crates+=(gpui_platform_macos gpui)
+            ;;
+        # gpui also runs these cases against its simulated windows.
+        crates/gpui_platform/tests/native/bounds.rs | crates/gpui_platform/tests/native/transition.rs | crates/gpui_platform/tests/native/window.rs)
+            natives
+            linux=true
+            test_crates+=(gpui)
             ;;
         crates/gpui_platform/tests/native/* | crates/gpui_platform/tests/lifecycle/*) natives; linux=true ;;
         crates/*/examples/* | crates/*/tests/* | crates/*/benches/*) natives ;;

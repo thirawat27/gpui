@@ -1,17 +1,17 @@
 use crate::{PlatformDispatcher, RunnableMeta};
-use async_task::Runnable;
 use futures::channel::oneshot;
 use gpui_scheduler::{
-    Clock, DedicatedOptions, LocalDispatch, LocalExecutor, Priority, Scheduler, SessionId, Task,
-    ThreadPriority, Timer, spawn_dedicated_thread_with,
+    Clock, DedicatedExecutor, DedicatedOptions, LocalDispatch, Priority, Runnable, RunnableBuilder,
+    Scheduler, SessionId, Timer,
 };
 use gpui_scheduler::{Instant, SystemTime};
 #[cfg(not(target_family = "wasm"))]
-use std::task::{Context, Poll};
 use std::{
-    any::Any,
     future::Future,
     pin::Pin,
+    task::{Context, Poll},
+};
+use std::{
     sync::{
         Arc,
         atomic::{AtomicU16, Ordering},
@@ -130,17 +130,6 @@ impl Scheduler for PlatformScheduler {
         self.dispatcher.dispatch_blocking(runnable);
     }
 
-    fn spawn_dedicated_thread(
-        &self,
-        name: String,
-        priority: ThreadPriority,
-        body: Box<dyn FnOnce() + Send>,
-    ) {
-        self.dispatcher
-            .spawn_dedicated_thread(name, priority, body)
-            .expect("failed to spawn dedicated thread");
-    }
-
     #[track_caller]
     fn timer(&self, duration: Duration) -> Timer {
         let (tx, rx) = oneshot::channel();
@@ -148,7 +137,7 @@ impl Scheduler for PlatformScheduler {
 
         // Create a runnable that will send the completion signal
         let location = std::panic::Location::caller();
-        let (runnable, _task) = async_task::Builder::new()
+        let (runnable, _task) = RunnableBuilder::new()
             .metadata(RunnableMeta {
                 location,
                 spawned: gpui_scheduler::SpawnTime(Instant::now()),
@@ -170,34 +159,13 @@ impl Scheduler for PlatformScheduler {
         self.clock.clone()
     }
 
-    fn spawn_dedicated(
-        self: Arc<Self>,
-        f: Box<
-            dyn FnOnce(
-                    LocalExecutor,
-                )
-                    -> Pin<Box<dyn Future<Output = Box<dyn Any + Send + Sync>> + 'static>>
-                + Send
-                + 'static,
-        >,
-    ) -> Task<Box<dyn Any + Send + Sync>> {
-        self.spawn_dedicated_with(DedicatedOptions::default(), f)
-    }
-
-    fn spawn_dedicated_with(
-        self: Arc<Self>,
-        options: DedicatedOptions,
-        f: Box<
-            dyn FnOnce(
-                    LocalExecutor,
-                )
-                    -> Pin<Box<dyn Future<Output = Box<dyn Any + Send + Sync>> + 'static>>
-                + Send
-                + 'static,
-        >,
-    ) -> Task<Box<dyn Any + Send + Sync>> {
+    fn start_dedicated_session(self: Arc<Self>, options: DedicatedOptions) -> DedicatedExecutor {
         let session_id = self.next_session_id();
-        spawn_dedicated_thread_with(session_id, self, options, f)
+        DedicatedExecutor::start_thread(session_id, options, |name, priority, body| {
+            self.dispatcher
+                .spawn_dedicated_thread(name, priority, body)
+                .expect("failed to spawn dedicated thread")
+        })
     }
 }
 
@@ -220,11 +188,12 @@ impl Clock for PlatformClock {
 mod tests {
     use super::*;
     use crate::RunnableVariant;
-    use gpui_scheduler::BackgroundExecutor;
+    use gpui_scheduler::{BackgroundExecutor, ThreadPriority};
 
     #[derive(Default)]
     struct SmokeDispatcher {
         expected_priority: ThreadPriority,
+        delayed_start: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
         idle: parking_lot::Mutex<Option<(RunnableVariant, Option<Duration>)>>,
     }
 
@@ -266,6 +235,10 @@ mod tests {
             body: Box<dyn FnOnce() + Send>,
         ) -> anyhow::Result<()> {
             assert_eq!(priority, self.expected_priority);
+            if let Some(delayed) = &self.delayed_start {
+                delayed.send(body).unwrap();
+                return Ok(());
+            }
             std::thread::Builder::new().name(name).spawn(body)?;
             Ok(())
         }
@@ -359,6 +332,87 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_dedicated_executor_cancels_parked_work_on_the_worker() {
+        let background = background_executor(ThreadPriority::Normal);
+        let dedicated = background.dedicated().executor();
+        let (notify, dropped) = std::sync::mpsc::channel();
+        let (_wake, woken) = futures::channel::oneshot::channel::<()>();
+        let parked = dedicated.spawn(async move {
+            let _guard = std::mem::DropGuard::new(notify, |tx| {
+                let _ = tx.send(std::thread::current().id());
+            });
+            woken.await.ok();
+        });
+        parked.detach();
+        let worker =
+            futures::executor::block_on(dedicated.spawn(async { std::thread::current().id() }));
+        drop(dedicated);
+        assert_eq!(
+            dropped.recv_timeout(Duration::from_secs(2)).unwrap(),
+            worker
+        );
+    }
+
+    #[test]
+    fn dropping_a_dedicated_executor_cancels_the_queue_behind_an_active_poll() {
+        let background = background_executor(ThreadPriority::Normal);
+        let dedicated = background.dedicated().executor();
+        let (entered, started) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let active = dedicated.spawn(async move {
+            entered.send(()).unwrap();
+            gate.recv().unwrap();
+        });
+        started.recv().unwrap();
+        let queued = dedicated.spawn(async { 42 });
+        drop(dedicated);
+        release.send(()).unwrap();
+        // The active poll finishes, but its task was already cancelled.
+        assert_eq!(futures::executor::block_on(active.fallible()), None);
+        assert_eq!(futures::executor::block_on(queued.fallible()), None);
+    }
+
+    fn delayed_worker() -> (
+        BackgroundExecutor,
+        std::sync::mpsc::Receiver<Box<dyn FnOnce() + Send>>,
+    ) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(SmokeDispatcher {
+            delayed_start: Some(sender),
+            ..Default::default()
+        });
+        let background = BackgroundExecutor::new(Arc::new(PlatformScheduler::new(dispatcher)));
+        (background, receiver)
+    }
+
+    #[test]
+    fn discarded_worker_start_cancels_the_submitted_task() {
+        use futures::FutureExt;
+        let (background, receiver) = delayed_worker();
+        let task = background.spawn_dedicated(|_| async { 42 });
+        assert!(!task.is_ready());
+        drop(receiver.try_recv().unwrap());
+        assert_eq!(task.fallible().now_or_never(), Some(None));
+    }
+
+    #[test]
+    fn cancelling_before_worker_start_skips_the_local_future_factory() {
+        let (background, receiver) = delayed_worker();
+        let (called, calls) = std::sync::mpsc::channel();
+        let task = background.spawn_dedicated(move |_| {
+            called.send(()).unwrap();
+            async {}
+        });
+        let start = receiver.try_recv().unwrap();
+        drop(task);
+        start();
+        assert_eq!(
+            calls.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+    }
+
+    #[test]
     fn spawn_dedicated_runs_on_a_real_separate_thread() {
         let background = background_executor(ThreadPriority::Normal);
         let task = background.spawn_dedicated(|_executor| async move {
@@ -420,6 +474,35 @@ mod tests {
         });
         let output = futures::executor::block_on(task);
         assert_eq!(output, 3);
+    }
+
+    #[test]
+    fn cancelling_parked_non_send_root_drops_it_on_the_worker() {
+        let background = background_executor(ThreadPriority::Normal);
+        let (wake, wait) = oneshot::channel::<()>();
+        let (parked, started) = std::sync::mpsc::channel();
+        let (notify, dropped) = std::sync::mpsc::channel();
+        let root = background.spawn_dedicated(move |local| async move {
+            let guard = std::rc::Rc::new(std::mem::DropGuard::new(notify, |tx| {
+                let _ = tx.send(std::thread::current().id());
+            }));
+            // This child can only run once the root has returned Pending.
+            local
+                .spawn(async move {
+                    parked.send(std::thread::current().id()).unwrap();
+                })
+                .detach();
+            let _ = wait.await;
+            drop(guard);
+        });
+        let worker = started.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_ne!(worker, std::thread::current().id());
+        drop(root);
+        assert_eq!(
+            dropped.recv_timeout(Duration::from_secs(2)).unwrap(),
+            worker
+        );
+        drop(wake);
     }
 
     #[test]

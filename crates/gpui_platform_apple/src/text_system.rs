@@ -938,7 +938,9 @@ impl AppleTextSystemState {
                 }
                 glyphs.push(ShapedGlyph {
                     id: GlyphId(glyph_id as u32),
-                    position: point(position.x as f32, position.y as f32).map(px),
+                    // CoreText positions glyphs with y growing upwards, while GPUI positions
+                    // grow downwards.
+                    position: point(position.x as f32, -(position.y as f32)).map(px),
                     index: ix_converter.utf8_ix,
                     is_emoji: self.is_color_glyph(font_id, GlyphId(glyph_id.into())),
                 });

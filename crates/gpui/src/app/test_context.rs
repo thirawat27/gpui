@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{anyhow, bail};
 use futures::StreamExt;
-use gpui_scheduler::TestScheduler;
+use gpui_scheduler::{TestRuntime, TestScheduler};
 
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 
@@ -36,6 +36,7 @@ enum TestSchedule {
     Standalone(Option<u64>),
     Shared {
         scheduler: Arc<TestScheduler>,
+        runtime: Option<Rc<TestRuntime>>,
         fn_name: Option<&'static str>,
     },
 }
@@ -65,9 +66,12 @@ impl TestAppBuilder {
     }
 
     /// Joins an existing scheduler in a fresh session, replacing any seed.
+    /// Keep the [`TestRuntime`] or context that owns the scheduler alive: the new
+    /// app doesn't. To share ownership, use [`TestAppContext::new_app_builder`].
     pub fn with_scheduler(mut self, scheduler: Arc<TestScheduler>) -> Self {
         self.schedule = TestSchedule::Shared {
             scheduler,
+            runtime: None,
             fn_name: None,
         };
         self
@@ -96,12 +100,17 @@ impl TestAppBuilder {
 
     /// Starts the configured application.
     pub fn build(self) -> TestAppContext {
-        let (scheduler, fn_name) = match self.schedule {
-            TestSchedule::Standalone(seed) => (
-                crate::test::new_scheduler(seed.unwrap_or_else(crate::test::default_seed)),
-                None,
-            ),
-            TestSchedule::Shared { scheduler, fn_name } => (scheduler, fn_name),
+        let (scheduler, runtime, fn_name) = match self.schedule {
+            TestSchedule::Standalone(seed) => {
+                let runtime =
+                    crate::test::new_runtime(seed.unwrap_or_else(crate::test::default_seed));
+                (runtime.scheduler().clone(), Some(Rc::new(runtime)), None)
+            }
+            TestSchedule::Shared {
+                scheduler,
+                runtime,
+                fn_name,
+            } => (scheduler, runtime, fn_name),
         };
         let test_platform = TestPlatform::with_resources(
             scheduler.foreground().into(),
@@ -110,6 +119,7 @@ impl TestAppBuilder {
         );
         let app = start_test_app(test_platform.clone(), self.assets);
         TestAppContext {
+            runtime,
             scheduler,
             test_platform,
             fn_name,
@@ -120,9 +130,18 @@ impl TestAppBuilder {
 
 /// Drives an embedded application on the deterministic test platform.
 /// `#[gpui::test]` shuts down the applications it supplies. For manually
-/// created apps, see [`Self::quit`]. Dropping a context only releases ownership.
+/// created apps, see [`Self::quit`]. Dropping a context doesn't request shutdown.
+///
+/// A context from [`Self::single`] or [`Self::builder`] owns its scheduler
+/// together with its clones and the peers that [`Self::new_app`] creates.
+/// Dropping the last of them cancels all pending tasks without running them, even
+/// if an [`ApplicationHandle`] or executor remains.
 #[derive(Clone)]
 pub struct TestAppContext {
+    /// `None` if the test harness or another context owns the scheduler.
+    /// Declared before `app`, so that tasks release their entity handles before
+    /// the app checks for leaked ones.
+    runtime: Option<Rc<TestRuntime>>,
     scheduler: Arc<TestScheduler>,
     test_platform: Rc<TestPlatform>,
     fn_name: Option<&'static str>,
@@ -160,6 +179,7 @@ impl TestAppContext {
     pub fn for_test(scheduler: &Arc<TestScheduler>, name: &'static str) -> Self {
         TestAppBuilder::new(TestSchedule::Shared {
             scheduler: scheduler.clone(),
+            runtime: None,
             fn_name: Some(name),
         })
         .build()
@@ -184,6 +204,7 @@ impl TestAppContext {
     pub fn new_app_builder(&self) -> TestAppBuilder {
         TestAppBuilder::new(TestSchedule::Shared {
             scheduler: self.scheduler.clone(),
+            runtime: self.runtime.clone(),
             fn_name: self.fn_name,
         })
     }
@@ -346,6 +367,16 @@ impl TestAppContext {
         self.scheduler.run();
     }
 
+    /// Advance virtual time and run tasks as timers expire.
+    pub fn advance_clock(&self, duration: Duration) {
+        self.scheduler.advance_clock(duration);
+    }
+
+    /// Run one task, returning whether there was work to do.
+    pub fn tick(&self) -> bool {
+        self.scheduler.tick()
+    }
+
     /// Deliver one display tick to each scheduled window in this app.
     ///
     /// Returns whether any tick was delivered. This does not drain tasks or advance
@@ -399,13 +430,11 @@ impl TestAppContext {
         self.run_until_parked()
     }
 
-    /// Dispatches a single keystroke without pumping the scheduler.
+    /// Presses and releases a key without pumping the scheduler. To hold a key down,
+    /// pass a [`KeyDownEvent`](crate::KeyDownEvent) to [`VisualTestContext::simulate_event`].
     #[track_caller]
     pub fn dispatch_keystroke(&mut self, window: AnyWindowHandle, keystroke: Keystroke) {
-        self.update_window(window, |_, window, cx| {
-            window.dispatch_keystroke(keystroke, cx)
-        })
-        .expect("failed to dispatch keystroke to test window");
+        test_input::dispatch_keystroke(self, window, keystroke);
     }
 
     /// Returns a stream of notifications whenever the entity calls [`Context::notify`].
@@ -665,6 +694,9 @@ impl VisualTestContext {
 
     /// Deliver a pending frame before platform input so hit testing uses the
     /// latest layout. Drain ready tasks after dispatch.
+    ///
+    /// The first mouse move hovers the window until it receives a
+    /// [`MouseExitEvent`](crate::MouseExitEvent). Entering and leaving redraw the window.
     #[track_caller]
     pub fn simulate_event<E: InputEvent>(&mut self, event: E) {
         let event = event.to_platform_input();
@@ -771,8 +803,23 @@ mod tests {
     }
 
     #[test]
+    fn pending_tasks_release_entities_before_a_standalone_app_checks_for_leaks() {
+        let mut cx = TestAppContext::single();
+        let entity = cx.new(|_| ());
+        let (_wake, woken) = futures::channel::oneshot::channel::<()>();
+        cx.foreground_executor()
+            .spawn(async move {
+                woken.await.ok();
+                drop(entity);
+            })
+            .detach();
+        cx.run_until_parked();
+    }
+
+    #[test]
     fn application_installs_callbacks_at_launch() {
-        let platform = crate::TestPlatform::new(crate::test::new_scheduler(0).foreground().into());
+        let runtime = crate::test::new_runtime(0);
+        let platform = crate::TestPlatform::new(runtime.scheduler().foreground().into());
         let application = crate::Application::new_inaccessible(platform.clone());
         let text_system = application.text_system();
         let reopened = Rc::new(Cell::new(0));
@@ -804,8 +851,64 @@ mod tests {
     }
 
     #[test]
+    fn application_receives_opened_urls() {
+        let runtime = crate::test::new_runtime(0);
+        let platform = crate::TestPlatform::new(runtime.scheduler().foreground().into());
+        let application = crate::Application::with_platform(platform.clone());
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        application.on_open_urls({
+            let opened = opened.clone();
+            move |urls| opened.borrow_mut().extend(urls)
+        });
+        let mut open_urls = platform
+            .open_urls_callback
+            .take()
+            .expect("the application registers its callback");
+        open_urls(vec!["example://one".into()]);
+        assert_eq!(opened.take(), ["example://one"]);
+    }
+
+    #[gpui::test]
+    async fn credentials_round_trip(cx: &mut TestAppContext) {
+        let (key, other_key) = ("com.example.app:one", "com.example.app:two");
+        let read = |key| cx.read(|cx| cx.read_credentials(key));
+        let write = |key, username, password: &[u8]| {
+            cx.read(|cx| cx.write_credentials(key, username, password))
+        };
+
+        assert_eq!(read(key).await.unwrap(), None);
+        write(key, "alice", b"first").await.unwrap();
+        write(other_key, "carol", b"other").await.unwrap();
+        write(key, "bob", b"second").await.unwrap();
+        assert_eq!(
+            read(key).await.unwrap(),
+            Some(("bob".into(), b"second".to_vec()))
+        );
+
+        cx.read(|cx| cx.delete_credentials(key)).await.unwrap();
+        assert_eq!(read(key).await.unwrap(), None);
+        assert_eq!(
+            read(other_key).await.unwrap(),
+            Some(("carol".into(), b"other".to_vec()))
+        );
+    }
+
+    #[gpui::test]
+    fn unavailable_and_recorded_platform_paths(cx: &mut TestAppContext) {
+        let path = PathBuf::from("/tmp/revealed");
+        assert_eq!(cx.platform().revealed_path(), None);
+        cx.read(|cx| {
+            cx.reveal_path(&path);
+            assert!(cx.app_path().is_err());
+            assert!(cx.path_for_auxiliary_executable("helper").is_err());
+        });
+        assert_eq!(cx.platform().revealed_path(), Some(path));
+    }
+
+    #[test]
     fn embedded_updates_flush_at_the_outermost_scope() {
-        let platform = crate::TestPlatform::new(crate::test::new_scheduler(0).foreground().into());
+        let runtime = crate::test::new_runtime(0);
+        let platform = crate::TestPlatform::new(runtime.scheduler().foreground().into());
         let mut handle = crate::Application::with_platform(platform).run_embedded(|_| {});
         let other = handle.clone();
         let flushed = Rc::new(Cell::new(false));

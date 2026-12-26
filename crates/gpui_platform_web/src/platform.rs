@@ -11,10 +11,10 @@ use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardEntry, ClipboardImagePreferences, ClipboardItem,
-    ClipboardReadError, ClipboardString, CursorStyle, ForegroundExecutor, GestureTuning,
-    PathPromptOptions, Platform, PlatformDisplay, PlatformGestures, PlatformKeyboardLayout,
-    PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, WindowAppearance, WindowKind,
-    WindowParams, popup::PopupNotSupportedError,
+    ClipboardKind, ClipboardReadError, ClipboardString, CursorStyle, ForegroundExecutor,
+    GestureTuning, PathPromptOptions, Platform, PlatformDisplay, PlatformGestures,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, ScrollPhysics, Task,
+    WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
 use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
 use std::{
@@ -342,6 +342,11 @@ impl Platform for WebPlatform {
         });
     }
 
+    fn quits_after_last_window_by_default(&self) -> bool {
+        // A page cannot quit itself.
+        false
+    }
+
     fn quit(&self) {
         log::warn!("WebPlatform::quit called, but quitting is not supported in the browser .");
     }
@@ -574,15 +579,21 @@ impl Platform for WebPlatform {
         true
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        None
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        match kind {
+            ClipboardKind::Standard => None,
+        }
     }
 
     fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
         *self.clipboard_image_preferences.borrow_mut() = preferences;
     }
 
-    fn read_from_clipboard_async(&self) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+    fn read_clipboard_async(
+        &self,
+        kind: ClipboardKind,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        let ClipboardKind::Standard = kind;
         let navigator = self.browser_window.navigator();
         // `navigator.clipboard` is undefined outside secure contexts; probing
         // first avoids a wasm-bindgen abort from invoking a method on
@@ -656,7 +667,8 @@ impl Platform for WebPlatform {
         })
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        let ClipboardKind::Standard = kind;
         if let Some(text) = item.text()
             && let Some(window) = web_sys::window()
         {

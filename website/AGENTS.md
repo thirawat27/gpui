@@ -1,7 +1,6 @@
 # Working on the website
 
-See [README.md](README.md) for setup, builds and deployment. Run the
-commands below from `website/`.
+See [README.md](README.md) for setup and builds. Run the commands below from `website/`.
 
 - Edit chapter content in [docs/src/](../docs/src/). When changing docs
   rendering, preserve both HTML and Markdown output. Run `pnpm test:docs`.

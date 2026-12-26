@@ -20,10 +20,13 @@ doctest = false
 
 [features]
 default = ["wayland", "x11"]
-test-support = ["gpui/test-support"]
+test-support = ["gpui/test-support", "gpui_renderer_wgpu?/test-support"]
+# Shape text with cosmic-text. Without it, every character has the same width.
+text-system = ["gpui_renderer_wgpu"]
 wayland = [
     "dep:accesskit_unix",
     "gpui_renderer_wgpu",
+    "text-system",
     "ashpd/wayland",
 
     "calloop-wayland-source",
@@ -44,6 +47,7 @@ x11 = [
     "gpui/x11",
     "dep:accesskit_unix",
     "gpui_renderer_wgpu",
+    "text-system",
     "ashpd",
 
     "as-raw-xcb-connection",

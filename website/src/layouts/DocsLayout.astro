@@ -1,8 +1,10 @@
 ---
 import type { MarkdownHeading } from "astro";
 import ChapterList from "@/components/docs/ChapterList.astro";
+import CodeCopyButton from "@/components/docs/CodeCopyButton.astro";
 import DocsNav from "@/components/docs/DocsNav.astro";
 import PageOutline from "@/components/docs/PageOutline.astro";
+import PageOutlineDropdown from "@/components/docs/PageOutlineDropdown.astro";
 import Eyebrow from "@/components/Eyebrow.astro";
 import MobileMenu from "@/components/MobileMenu.astro";
 import SiteFooter from "@/components/SiteFooter.astro";
@@ -19,6 +21,7 @@ const { title, description, source, outline = [] } = Astro.props;
 ---
 
 <BaseLayout {title} {description}>
+  <CodeCopyButton />
   <div
     class:list={[
       "mx-auto grid min-h-dvh max-w-[84rem] grid-rows-[auto_1fr] border-x lg:grid-cols-[15rem_minmax(0,1fr)] lg:grid-rows-none",
@@ -30,9 +33,7 @@ const { title, description, source, outline = [] } = Astro.props;
       <div
         class:list={[
           "border-b",
-          outline.length > 0
-            ? "flex items-start lg:mt-11 lg:block xl:hidden"
-            : "lg:hidden",
+          outline.length > 0 ? "flex items-start xl:hidden" : "lg:hidden",
         ]}
       >
         <MobileMenu label="Chapters" until="lg" class="min-w-0">
@@ -45,9 +46,10 @@ const { title, description, source, outline = [] } = Astro.props;
                 aria-hidden="true"
                 class="mt-4 h-3 shrink-0 border-l lg:hidden"
               />
-              <MobileMenu label="On this page" until="xl" class="min-w-0">
+              <MobileMenu label="On this page" until="lg" class="min-w-0">
                 <PageOutline headings={outline} />
               </MobileMenu>
+              <PageOutlineDropdown headings={outline} />
             </>
           )
         }

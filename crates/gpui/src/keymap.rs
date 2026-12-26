@@ -1138,6 +1138,28 @@ mod tests {
         assert!(dispatched.is_empty());
     }
 
+    #[test]
+    fn typed_characters_match_bindings_without_the_modifiers_that_produced_them() {
+        for (typed, binding, matches) in [
+            // Option or Alt types a character.
+            ("alt-s->ß", "ß", true),
+            // AltGr is reported as ctrl-alt.
+            ("ctrl-alt-q->@", "@", true),
+            ("ctrl-alt-q->@", "ctrl-@", false),
+            ("ctrl-alt-q->@", "ctrl-alt-q", true),
+            // Without Alt, Control is part of the shortcut.
+            ("ctrl-;->ö", "ctrl-ö", true),
+            ("ctrl-;->ö", "ö", false),
+            ("ctrl-;->ö", "ctrl-;", true),
+            ("cmd-;->ö", "cmd-ö", true),
+            ("cmd-;->ö", "ö", false),
+        ] {
+            let typed = [Keystroke::parse(typed).unwrap()];
+            let matched = KeyBinding::new(binding, ActionAlpha {}, None).match_keystrokes(&typed);
+            assert_eq!(matched, matches.then_some(false), "{typed:?} {binding}");
+        }
+    }
+
     fn describe_bindings(bindings: &[KeyBinding]) -> Vec<(String, &'static str)> {
         bindings
             .iter()

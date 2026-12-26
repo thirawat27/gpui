@@ -1,4 +1,4 @@
-use crate::{App, Entity, EventEmitter, TestAppContext, TestBackgroundExecutorExt as _};
+use crate::{App, Entity, EventEmitter, TestAppContext};
 use futures::channel::oneshot;
 use postage::prelude::{Sink as _, Stream as _};
 use std::time::Duration;
@@ -64,7 +64,7 @@ impl<T: 'static> TestEntityExt<T> for Entity<T> {
             })
         });
 
-        cx.background_executor().advance_clock(advance_clock_by);
+        cx.advance_clock(advance_clock_by);
 
         async move {
             rx.recv()

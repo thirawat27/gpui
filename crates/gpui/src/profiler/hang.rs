@@ -10,11 +10,6 @@
 //! reports each completed activity interval containing hangs as a
 //! [`HangIncident`].
 
-use std::time::Duration;
-
-use gpui_scheduler::Instant;
-use serde::Serialize;
-
 #[cfg(not(target_family = "wasm"))]
 mod monitor;
 #[cfg(not(target_family = "wasm"))]
@@ -22,14 +17,19 @@ pub(crate) use monitor::HangMonitor;
 #[cfg(not(target_family = "wasm"))]
 pub use monitor::{HangMonitorConfig, HangMonitorError, HangMonitorPoll, HangMonitorPollReason};
 
-/// Version of the power/visibility-aware measurement rules.
-pub const MEASUREMENT_VERSION: u32 = 3;
-
 use super::SerializedLocation;
 use super::journal::{
     ForegroundEvent, ForegroundJournal, ForegroundJournalCollector, ForegroundJournalEntry,
     FrameSnapshot, IntervalBoundary, IntervalSealer,
 };
+
+use std::time::Duration;
+
+use gpui_scheduler::Instant;
+use serde::Serialize;
+
+/// Version of the power/visibility-aware measurement rules.
+pub const MEASUREMENT_VERSION: u32 = 3;
 
 /// Detects foreground hangs by polling the journal.
 ///

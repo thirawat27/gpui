@@ -32,6 +32,7 @@ harness = false
 
 [features]
 runtime_shaders = ["gpui_renderer_metal/runtime_shaders"]
+test-support = ["gpui/test-support", "gpui_renderer_metal/test-support"]
 
 
 [target.'cfg(target_os = "ios")'.dev-dependencies]

@@ -2,6 +2,8 @@ use crate::BackgroundExecutor;
 #[cfg(not(target_family = "wasm"))]
 use crate::ForegroundExecutor;
 use gpui_scheduler::{SharedRng, TestScheduler, Yield};
+#[cfg(not(target_family = "wasm"))]
+use std::sync::Arc;
 use std::{ops::RangeInclusive, time::Duration};
 
 /// Controls the deterministic scheduler behind a [`BackgroundExecutor`].
@@ -11,18 +13,24 @@ pub trait TestBackgroundExecutorExt {
     fn simulate_random_delay(&self) -> Yield;
 
     /// Advance virtual time and run tasks as timers expire.
+    #[deprecated(since = "0.4.0", note = "use `TestAppContext::advance_clock` instead")]
     fn advance_clock(&self, duration: Duration);
 
     /// Run one task, returning whether there was work to do.
+    #[deprecated(since = "0.4.0", note = "use `TestAppContext::tick` instead")]
     fn tick(&self) -> bool;
 
     /// Drain ready tasks without advancing virtual time or delivering a display tick.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use `TestAppContext::run_until_parked` instead"
+    )]
     fn run_until_parked(&self);
 
     /// Run subsequent [`BackgroundExecutor::spawn_blocking`] closures on the native
     /// blocking pool for all executors sharing this scheduler. Other tasks stay on
     /// the test thread. Worker completion order is not deterministic. Await the
-    /// returned tasks; [`Self::run_until_parked`] does not wait for external work.
+    /// returned tasks; `TestAppContext::run_until_parked` does not wait for external work.
     /// No separate call to [`Self::allow_parking`] is needed.
     #[cfg(not(target_family = "wasm"))]
     fn allow_blocking_threads(&self);
@@ -128,15 +136,16 @@ impl TestForegroundExecutorExt for ForegroundExecutor {
     }
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(not(target_family = "wasm"))]
 pub(crate) async fn wait_for(
-    executor: &BackgroundExecutor,
+    scheduler: &Arc<TestScheduler>,
     timeout: Duration,
     mut ready: impl FnMut() -> bool,
 ) -> anyhow::Result<()> {
+    let executor = scheduler.background();
     let start = executor.now();
     loop {
-        executor.run_until_parked();
+        scheduler.run();
         if ready() {
             return Ok(());
         }
@@ -158,12 +167,11 @@ mod tests {
 
     #[gpui::test]
     fn visual_wait_drains_ready_work_at_the_deadline(cx: &crate::TestAppContext) {
-        let executor = cx.background_executor();
         let timeout = Duration::from_millis(5);
         let ready = Rc::new(Cell::new(false));
-        let mut wait = pin!(wait_for(executor, timeout, || ready.get()));
+        let mut wait = pin!(wait_for(cx.scheduler(), timeout, || ready.get()));
         assert!(wait.as_mut().now_or_never().is_none());
-        executor.advance_clock(timeout);
+        cx.advance_clock(timeout);
         let flag = ready.clone();
         cx.foreground_executor()
             .spawn(async move { flag.set(true) })
@@ -172,13 +180,14 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn visual_wait_polls_at_the_virtual_deadline(executor: BackgroundExecutor) {
+    async fn visual_wait_polls_at_the_virtual_deadline(cx: &mut crate::TestAppContext) {
+        let executor = cx.executor();
         let timeout = Duration::from_millis(13);
         let start = executor.now();
-        assert!(wait_for(&executor, timeout, || false).await.is_err());
+        assert!(wait_for(cx.scheduler(), timeout, || false).await.is_err());
         assert_eq!(executor.now().duration_since(start), timeout);
         let start = executor.now();
-        wait_for(&executor, timeout, || {
+        wait_for(cx.scheduler(), timeout, || {
             executor.now().duration_since(start) == timeout
         })
         .await

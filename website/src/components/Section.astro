@@ -14,23 +14,39 @@ const {
   class: className,
   ...attributes
 } = Astro.props;
+const patternId = `stripes-${attributes["aria-labelledby"] ?? crypto.randomUUID()}`;
 ---
 
 <Tag
   {...attributes}
   class:list={[
     "border-t",
-    !divider && "first:border-t-0",
-    divider && [
-      "relative before:pointer-events-none",
-      "before:absolute before:inset-x-0 before:top-0",
-      "before:h-2.5 before:border-b",
-      "before:bg-[repeating-linear-gradient(135deg,transparent_0_4px,var(--section-stripe)_4px_5px)]",
-    ],
+    divider ? "relative" : "first:border-t-0",
     spacing === "default" && "px-5 py-8 sm:px-8 lg:px-12 lg:py-10",
     spacing === "home" && "py-[clamp(2.75rem,5vw,4.5rem)]",
     className,
   ]}
 >
+  {
+    divider && (
+      <svg
+        aria-hidden="true"
+        class="bg-site pointer-events-none absolute inset-x-0 top-0 h-2.5 w-full border-b text-(--section-stripe)"
+      >
+        <defs>
+          <pattern
+            id={patternId}
+            width="6"
+            height="4"
+            patternUnits="userSpaceOnUse"
+            patternTransform="rotate(45)"
+          >
+            <path d="M0 0v4" stroke="currentColor" stroke-width="1.5" />
+          </pattern>
+        </defs>
+        <rect width="100%" height="100%" fill={`url(#${patternId})`} />
+      </svg>
+    )
+  }
   <slot />
 </Tag>

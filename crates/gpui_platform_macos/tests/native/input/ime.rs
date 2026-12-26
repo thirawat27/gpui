@@ -1,11 +1,18 @@
 //! Observe the edits delivered to a focused text client, not the keyboard
 //! events used to produce them. Ranges in this interface count UTF-16 units.
 use super::{driver, input_window, test};
+use crate::macos::native_view;
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
     App, AsyncApp, Bounds, FocusHandle, InputHandler, Pixels, Point, UTF16Selection, Window,
     canvas, div, prelude::*,
 };
+use objc2::{
+    msg_send,
+    rc::{Retained, Weak, autoreleasepool},
+    runtime::AnyObject,
+};
+use objc2_foundation::NSRange;
 
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
@@ -84,7 +91,7 @@ impl InputHandler for Client {
         _: &mut Window,
         _: &mut App,
     ) -> Option<String> {
-        None
+        Some("hello".into())
     }
 
     fn bounds_for_range(
@@ -164,4 +171,22 @@ async fn composed_character_reaches_the_focused_text_client(cx: &mut AsyncApp) {
             .update(cx, |field, _, _| field.client.marked.borrow().is_none())
             .unwrap()
     );
+}
+
+#[test]
+async fn attributed_substring_is_autoreleased(cx: &mut AsyncApp) {
+    let (handle, _edits) = field(cx).await;
+    let view = handle
+        .update(cx, |_, window, _| native_view(window))
+        .unwrap();
+    let substring = autoreleasepool(|_| {
+        let mut actual_range = NSRange::new(0, 0);
+        // SAFETY: GPUI's NSView implements this NSTextInputClient method, and
+        // `actual_range` outlives the synchronous call.
+        let substring: Retained<AnyObject> = unsafe {
+            msg_send![&*view, attributedSubstringForProposedRange: NSRange::new(0, 5), actualRange: &mut actual_range]
+        };
+        Weak::from_retained(&substring)
+    });
+    assert!(substring.load().is_none(), "the substring leaked");
 }

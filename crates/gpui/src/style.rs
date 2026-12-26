@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     hash::{Hash, Hasher},
     iter, mem,
     ops::Range,
@@ -11,7 +12,7 @@ use crate::{
     PointRefinement, Rgba, SharedString, Size, SizeRefinement, StrikethroughStyle, TextAlign,
     TextRun, UnderlineStyle, black, phi, point, px, rems, size,
 };
-use gpui_util::{canonical_float_bits, collections::FxHashSet};
+use gpui_util::canonical_float_bits;
 use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -37,7 +38,14 @@ impl ObjectFit {
         bounds: Bounds<Pixels>,
         image_size: Size<DevicePixels>,
     ) -> Bounds<Pixels> {
-        let image_size = image_size.map(|dimension| Pixels::from(u32::from(dimension)));
+        self.fit(
+            bounds,
+            image_size.map(|dimension| Pixels::from(u32::from(dimension))),
+        )
+    }
+
+    /// Like [`Self::get_bounds`], with the size the image is displayed at.
+    pub(crate) fn fit(&self, bounds: Bounds<Pixels>, image_size: Size<Pixels>) -> Bounds<Pixels> {
         let image_ratio = image_size.width / image_size.height;
         let bounds_ratio = bounds.size.width / bounds.size.height;
 
@@ -869,6 +877,9 @@ impl From<Rgba> for HighlightStyle {
 }
 
 /// Combine and merge the highlights and ranges in the two iterators.
+///
+/// Where ranges overlap, later highlights are applied on top of earlier ones,
+/// and those in `b` on top of those in `a`.
 pub fn combine_highlights(
     a: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
     b: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
@@ -886,7 +897,8 @@ pub fn combine_highlights(
     endpoints.sort_unstable_by_key(|(position, _, _)| *position);
     let mut endpoints = endpoints.into_iter().peekable();
 
-    let mut active_styles = FxHashSet::default();
+    // Ordered by ID, so overlapping highlights apply in the order they were given.
+    let mut active_styles = BTreeSet::new();
     let mut ix = 0;
     iter::from_fn(move || {
         while let Some((endpoint_ix, highlight_id, is_start)) = endpoints.peek() {
@@ -1299,6 +1311,23 @@ mod tests {
             style_c, expected_style,
             "Blending styles should blend properties where possible and override all others"
         );
+    }
+
+    #[test]
+    fn combine_highlights_applies_later_highlights_last() {
+        let colors = [red(), green(), blue(), yellow()];
+        for first in colors {
+            for second in colors {
+                for third in colors {
+                    let combined = combine_highlights(
+                        [(0..4, first.into()), (0..4, second.into())],
+                        [(0..4, third.into())],
+                    )
+                    .collect::<Vec<_>>();
+                    assert_eq!(combined, [(0..4, third.into())]);
+                }
+            }
+        }
     }
 
     #[test]

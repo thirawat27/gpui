@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Result, anyhow};
-pub use bench_metrics::{BenchMeasurement, CountingAllocator, MetricReport};
+use bench_metrics::{BenchMeasurement, MetricReport};
 use hdrhistogram::Histogram;
 
 use crate::{

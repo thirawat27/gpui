@@ -1,0 +1,67 @@
+---
+import type { MarkdownHeading } from "astro";
+import { ChevronDown } from "lucide-react";
+import PageOutline from "./PageOutline.astro";
+
+interface Props {
+  headings: MarkdownHeading[];
+}
+
+const { headings } = Astro.props;
+---
+
+<details
+  id="page-outline-dropdown"
+  class="group relative hidden lg:block xl:hidden"
+>
+  <summary
+    class="flex min-h-11 cursor-pointer list-none items-center gap-2 px-4 text-sm text-neutral-700 hover:text-black dark:text-neutral-300 dark:hover:text-neutral-100 [&::-webkit-details-marker]:hidden"
+  >
+    On this page
+    <ChevronDown
+      aria-hidden="true"
+      className="size-4 text-neutral-500 group-open:rotate-180 dark:text-neutral-400"
+    />
+  </summary>
+  <div
+    class:list={[
+      "absolute top-full left-2 z-20 mt-1 max-h-[min(32rem,75dvh)] w-80 overflow-y-auto overscroll-contain rounded-lg border bg-white shadow-lg dark:bg-neutral-900",
+      "[&_nav]:p-1.5 [&_ul]:space-y-0.5 [&_a]:rounded-sm [&_a]:px-2.5 [&_a]:py-2",
+      "[&_a:hover]:bg-neutral-100 [&_a:hover]:no-underline dark:[&_a:hover]:bg-neutral-800",
+    ]}
+  >
+    <PageOutline headings={headings} />
+  </div>
+</details>
+
+<script>
+  const dropdown = document.querySelector<HTMLDetailsElement>(
+    "#page-outline-dropdown",
+  )!;
+
+  const breakpoint = window.matchMedia("(64rem <= width < 80rem)");
+  breakpoint.addEventListener("change", () => {
+    dropdown.open = false;
+  });
+
+  document.addEventListener("click", (event) => {
+    if (!dropdown.open || !(event.target instanceof Element)) return;
+    if (!dropdown.contains(event.target) || event.target.closest("a")) {
+      dropdown.open = false;
+    }
+  });
+  dropdown.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && dropdown.open) {
+      dropdown.open = false;
+      dropdown.querySelector("summary")!.focus();
+    }
+  });
+  dropdown.addEventListener("focusout", (event) => {
+    if (
+      event.relatedTarget instanceof Node &&
+      !dropdown.contains(event.relatedTarget)
+    ) {
+      dropdown.open = false;
+    }
+  });
+</script>

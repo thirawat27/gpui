@@ -501,7 +501,7 @@ mod tests {
         });
         cx.run_until_parked();
         let pose_after = move |advance: Duration| {
-            cx.executor().advance_clock(advance);
+            cx.advance_clock(advance);
             cx.update(|window, cx| {
                 window.run_next_frame_callbacks(cx);
                 window.advance_scene_animations(cx);

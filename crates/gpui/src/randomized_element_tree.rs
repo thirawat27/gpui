@@ -3554,7 +3554,6 @@ fn random_opacity(rng: &mut StdRng) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use crate::TestBackgroundExecutorExt as _;
     mod lifecycle;
 
     use super::*;
@@ -3979,8 +3978,7 @@ mod tests {
             match step {
                 1 => {
                     cx.run_until_parked();
-                    cx.background_executor()
-                        .advance_clock(std::time::Duration::from_millis(600));
+                    cx.advance_clock(std::time::Duration::from_millis(600));
                     cx.run_until_parked();
                     let hovered = draw_window(window, cx);
                     assert!(!hovered.frame.tooltips.is_empty());
@@ -4155,9 +4153,7 @@ mod tests {
             // after hover entry, before either window handles the next press.
             if config.paint == TreePaint::Controls && step == 2 {
                 apps[0].run_until_parked();
-                apps[0]
-                    .background_executor()
-                    .advance_clock(std::time::Duration::from_millis(600));
+                apps[0].advance_clock(std::time::Duration::from_millis(600));
                 apps[0].run_until_parked();
                 let [hovered, refreshed] =
                     [0, 1].map(|index| observe_frame(apps[index], windows[index].0, index == 1));

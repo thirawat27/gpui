@@ -1,8 +1,13 @@
 use crate::{
-    Bounds, Empty, EmptyView, Global, Modifiers, MouseButton, Platform as _, TestAppContext,
-    VisualTestContext, Window, div, point, prelude::*, px, size,
+    Bounds, Capslock, CursorStyle, Empty, EmptyView, FileDropEvent, FocusHandle, Global, Modifiers,
+    MouseButton, MouseExitEvent, OperatingSystem, Platform as _, PlatformInfo, PlatformTarget,
+    PlatformWindow as _, QuitMode, TestAppContext, VisualTestContext, Window, WindowBounds,
+    WindowOptions, div, point, prelude::*, px, size,
 };
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 struct Counter(usize);
 
@@ -353,4 +358,263 @@ fn test_globals() {
             .as_deref(),
         Some("world")
     );
+}
+
+#[test]
+fn mouse_move_hovers_the_window_until_the_pointer_exits() {
+    struct PointerCursor;
+
+    impl Render for PointerCursor {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().cursor_pointer()
+        }
+    }
+
+    let mut cx = TestAppContext::single();
+    let (_, mut visual) = cx.add_window_view(|_, _| PointerCursor);
+    let position = point(px(10.), px(10.));
+    assert!(!visual.update(|window, _| window.is_window_hovered()));
+    assert_eq!(visual.platform().cursor_style(), CursorStyle::Arrow);
+
+    visual.simulate_mouse_move(position, None, Modifiers::none());
+    assert!(visual.update(|window, _| window.is_window_hovered()));
+    assert!(visual.platform_window().is_hovered());
+    assert_eq!(visual.platform().cursor_style(), CursorStyle::PointingHand);
+
+    visual.simulate_event(MouseExitEvent {
+        position,
+        ..Default::default()
+    });
+    assert!(!visual.update(|window, _| window.is_window_hovered()));
+    assert!(!visual.platform_window().is_hovered());
+}
+
+#[test]
+fn hover_changes_redraw_the_window_only_on_transitions() {
+    let mut cx = TestAppContext::single();
+    let renders = Rc::new(Cell::new(0));
+    let (_, mut visual) = cx.add_window_view(|_, _| RenderCount(renders.clone()));
+    visual.run_until_parked_with_frame();
+    let before = renders.get();
+
+    visual.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+    visual.run_frame();
+    assert_eq!(renders.get(), before + 1);
+
+    visual.simulate_mouse_move(point(px(20.), px(20.)), None, Modifiers::none());
+    visual.run_frame();
+    assert_eq!(renders.get(), before + 1);
+}
+
+struct KeyLog {
+    focus: FocusHandle,
+    events: Rc<RefCell<Vec<String>>>,
+}
+
+impl Render for KeyLog {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let log = |kind: &'static str| {
+            let events = self.events.clone();
+            move |key: &str| events.borrow_mut().push(format!("{kind} {key}"))
+        };
+        let (down, up, click) = (log("down"), log("up"), log("click"));
+        div()
+            .id("key-log")
+            .track_focus(&self.focus)
+            .on_key_down(move |event, _, _| down(&event.keystroke.key))
+            .on_key_up(move |event, _, _| up(&event.keystroke.key))
+            .on_click(move |_, _, _| click("button"))
+    }
+}
+
+#[test]
+fn simulated_keys_are_released_before_the_next_press() {
+    let mut cx = TestAppContext::single();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let (_, mut visual) = cx.add_window_view(|window, cx| {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        KeyLog {
+            focus,
+            events: events.clone(),
+        }
+    });
+
+    visual.simulate_keystrokes("enter space");
+    assert_eq!(
+        events.take(),
+        [
+            "down enter",
+            "click button",
+            "up enter",
+            "down space",
+            "click button",
+            "up space",
+        ]
+    );
+
+    visual.simulate_input("ab");
+    assert_eq!(events.take(), ["down a", "up a", "down b", "up b"]);
+}
+
+#[test]
+fn simulated_key_press_may_close_its_window() {
+    let mut cx = TestAppContext::single();
+    let mut visual = cx.add_empty_window();
+    let _subscription = visual
+        .cx
+        .update(|cx| cx.observe_keystrokes(|_, window, _| window.remove_window()));
+    visual.simulate_keystrokes("escape");
+    assert!(cx.windows().is_empty());
+}
+
+#[gpui::test]
+fn mouse_and_modifiers_survive_platform_resyncs(cx: &mut TestAppContext) {
+    let mut cx = cx.add_empty_window();
+    let position = point(px(30.), px(40.));
+    let input_state =
+        |window: &mut Window, _: &mut crate::App| (window.mouse_position(), window.modifiers());
+
+    cx.simulate_mouse_move(position, None, Modifiers::shift());
+    cx.simulate_resize(size(px(500.), px(400.)));
+    assert_eq!(cx.update(input_state), (position, Modifiers::shift()));
+
+    cx.simulate_modifiers_change(Modifiers::control());
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert_eq!(cx.update(input_state), (position, Modifiers::control()));
+
+    let position = point(px(50.), px(60.));
+    cx.simulate_event(FileDropEvent::Pending { position });
+    cx.simulate_resize(size(px(600.), px(400.)));
+    assert_eq!(cx.update(input_state), (position, Modifiers::control()));
+
+    let position = point(px(-5.), px(60.));
+    cx.simulate_event(MouseExitEvent {
+        position,
+        pressed_button: None,
+        modifiers: Modifiers::alt(),
+    });
+    cx.simulate_resize(size(px(500.), px(400.)));
+    assert_eq!(cx.update(input_state), (position, Modifiers::alt()));
+}
+
+#[gpui::test]
+fn capslock_survives_activation(cx: &mut TestAppContext) {
+    let mut cx = cx.add_empty_window();
+    cx.simulate_capslock_change(true);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|window, _| window.capslock()),
+        Capslock { on: true }
+    );
+}
+
+#[gpui::test]
+fn platform_window_reports_activation(cx: &mut TestAppContext) {
+    let mut cx = cx.add_empty_window();
+    assert!(!cx.platform_window().is_active());
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert!(cx.platform_window().is_active());
+    cx.deactivate_window();
+    assert!(!cx.platform_window().is_active());
+}
+
+#[gpui::test]
+fn windows_report_their_placement(cx: &mut TestAppContext) {
+    let bounds = Bounds::new(point(px(10.), px(20.)), size(px(300.), px(200.)));
+    let open = |window_bounds| {
+        let window = cx
+            .application_handle()
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(window_bounds),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| Empty),
+            )
+            .expect("open a test window");
+        VisualTestContext::from_window(window.into(), cx)
+    };
+    let placement = |window: &mut Window, _: &mut crate::App| {
+        (
+            window.window_bounds(),
+            window.is_maximized(),
+            window.is_fullscreen(),
+        )
+    };
+    let windowed = (WindowBounds::Windowed(bounds), false, false);
+    let maximized = (WindowBounds::Maximized(bounds), true, false);
+    let fullscreen = (WindowBounds::Fullscreen(bounds), false, true);
+
+    let mut window = open(WindowBounds::Fullscreen(bounds));
+    assert_eq!(window.update(placement), fullscreen);
+    window.update(|window, _| window.toggle_fullscreen());
+    assert_eq!(window.update(placement), windowed);
+
+    let mut window = open(WindowBounds::Maximized(bounds));
+    assert_eq!(window.update(placement), maximized);
+    window.update(|window, _| window.set_bounds(Bounds::default(), None));
+    assert_eq!(window.update(placement), maximized);
+    window.update(|window, _| window.toggle_fullscreen());
+    assert_eq!(window.update(placement), fullscreen);
+    window.update(|window, _| window.zoom_window());
+    assert_eq!(window.update(placement), fullscreen);
+    window.update(|window, _| window.toggle_fullscreen());
+    assert_eq!(window.update(placement), maximized);
+    window.update(|window, _| window.zoom_window());
+    assert_eq!(window.update(placement), windowed);
+}
+
+#[gpui::test]
+fn window_manager_requests_are_recorded(cx: &mut TestAppContext) {
+    let mut cx = cx.add_empty_window();
+    let window = cx.platform_window();
+    assert_eq!(window.minimize_count(), 0);
+    assert_eq!(window.window_move_count(), 0);
+    assert_eq!(window.window_menu_position(), None);
+
+    let position = point(px(3.), px(4.));
+    cx.update(|window, _| {
+        window.minimize_window();
+        window.start_window_move();
+        window.show_window_menu(position);
+    });
+    assert_eq!(window.minimize_count(), 1);
+    assert_eq!(window.window_move_count(), 1);
+    assert_eq!(window.window_menu_position(), Some(position));
+}
+
+#[test]
+fn platform_decides_whether_the_default_quit_mode_quits() {
+    for (os, quits) in [
+        (OperatingSystem::Mac, false),
+        (OperatingSystem::Windows, true),
+        (OperatingSystem::Linux, true),
+    ] {
+        let mut cx = TestAppContext::single();
+        cx.platform().set_platform_info(PlatformInfo {
+            os,
+            target: PlatformTarget::Native,
+        });
+        let quit = Rc::new(Cell::new(false));
+        cx.update(|cx| {
+            cx.set_quit_mode(QuitMode::Default);
+            let quit = quit.clone();
+            cx.on_app_quit(move |_| {
+                quit.set(true);
+                async {}
+            })
+            .detach();
+        });
+
+        let window = cx.add_window(|_, _| Empty);
+        window
+            .update(&mut cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(quit.get(), quits, "{os:?}");
+    }
 }

@@ -2,10 +2,10 @@ mod display;
 mod platform;
 mod window;
 
-use display::TestDisplay;
 pub use platform::TestPlatform;
 pub use window::TestWindow;
 
+use display::TestDisplay;
 use std::{cell::Cell, rc::Rc};
 
 #[derive(Default)]

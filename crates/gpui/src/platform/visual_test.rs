@@ -1,18 +1,21 @@
-//! Visual test platform combining native macOS rendering with deterministic scheduling.
+//! Visual test platform combining native windows and rendering with deterministic scheduling.
 //!
 //! This platform is used for visual tests that need:
-//! - Real rendering (e.g. Metal/compositor) for accurate screenshots
+//! - Real rendering with the platform's GPU backend for accurate screenshots
 //! - Deterministic task scheduling
 //! - Controllable time via `advance_clock`
 
 use crate::{
-    ActivityGuard, AnyWindowHandle, ClipboardItem, CursorStyle, ForegroundExecutor,
+    ActivityGuard, AnyWindowHandle, ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor,
     PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
     PlatformWindow, Task, WindowAppearance, WindowParams,
 };
 use anyhow::Result;
 use futures::channel::oneshot;
+use gpui_util::collections::FxHashMap;
 use parking_lot::Mutex;
+#[cfg(target_os = "windows")]
+use smallvec::SmallVec;
 
 use std::{
     path::{Path, PathBuf},
@@ -20,33 +23,35 @@ use std::{
     sync::Arc,
 };
 
-/// A platform that combines native macOS rendering with deterministic scheduling.
+/// A platform that combines native windows and rendering with deterministic scheduling.
 ///
 /// This allows visual tests to:
-/// - Render real UI via Metal for accurate screenshots
+/// - Render real UI with the platform's GPU backend for accurate screenshots
 /// - Control task scheduling using the application's executors
 /// - Advance simulated time for testing time-based behaviors (tooltips, animations, etc.)
+///
+/// It never runs the native event loop. Windows receive only the native events the OS delivers
+/// while a call into it is in progress, and work the native platform defers to its own executor
+/// doesn't run.
 pub struct VisualTestPlatform {
     foreground_executor: ForegroundExecutor,
     quit_callback: super::test::QuitCallback,
     platform: Rc<dyn Platform>,
-    clipboard: Mutex<Option<ClipboardItem>>,
-    find_pasteboard: Mutex<Option<ClipboardItem>>,
+    clipboards: Mutex<FxHashMap<ClipboardKind, ClipboardItem>>,
 }
 
 impl VisualTestPlatform {
-    /// Creates a new VisualTestPlatform with the given random seed.
+    /// Creates a platform that runs tasks on `foreground_executor`. Get one from
+    /// a `gpui_scheduler::TestRuntime`, and keep the runtime alive during the test.
     ///
-    /// The seed controls the test scheduler's execution order.
-    pub fn new(platform: Rc<dyn Platform>, seed: u64) -> Self {
-        let foreground_executor = crate::test::new_scheduler(seed).foreground().into();
-
+    /// `platform` must already be able to open windows, since this never calls its `run`. Use
+    /// `gpui_platform::visual_test_platform()`.
+    pub fn new(platform: Rc<dyn Platform>, foreground_executor: ForegroundExecutor) -> Self {
         Self {
             foreground_executor,
             quit_callback: Default::default(),
             platform,
-            clipboard: Mutex::new(None),
-            find_pasteboard: Mutex::new(None),
+            clipboards: Default::default(),
         }
     }
 }
@@ -68,6 +73,10 @@ impl Platform for VisualTestPlatform {
         on_finish_launching();
     }
 
+    fn quits_after_last_window_by_default(&self) -> bool {
+        self.platform.quits_after_last_window_by_default()
+    }
+
     fn quit(&self) {
         self.quit_callback.request(&self.foreground_executor);
     }
@@ -76,13 +85,33 @@ impl Platform for VisualTestPlatform {
 
     fn activate(&self, _ignoring_other_apps: bool) {}
 
+    #[cfg(target_os = "macos")]
     fn set_activation_policy(&self, _policy: crate::ActivationPolicy) {}
 
+    #[cfg(target_os = "macos")]
     fn hide(&self) {}
 
+    #[cfg(target_os = "macos")]
     fn hide_other_apps(&self) {}
 
+    #[cfg(target_os = "macos")]
     fn unhide_other_apps(&self) {}
+
+    #[cfg(target_os = "windows")]
+    fn perform_dock_menu_action(&self, _action: usize) {}
+
+    #[cfg(target_os = "windows")]
+    fn update_jump_list(
+        &self,
+        _menus: Vec<crate::MenuItem>,
+        _entries: Vec<SmallVec<[PathBuf; 2]>>,
+    ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
+        Task::ready(Vec::new())
+    }
+
+    fn compositor_name(&self) -> &'static str {
+        self.platform.compositor_name()
+    }
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         self.platform.displays()
@@ -187,22 +216,12 @@ impl Platform for VisualTestPlatform {
         self.platform.should_auto_hide_scrollbars()
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.clipboard.lock().clone()
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        self.clipboards.lock().get(&kind).cloned()
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        *self.clipboard.lock() = Some(item);
-    }
-
-    #[cfg(target_os = "macos")]
-    fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
-        self.find_pasteboard.lock().clone()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn write_to_find_pasteboard(&self, item: ClipboardItem) {
-        *self.find_pasteboard.lock() = Some(item);
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        self.clipboards.lock().insert(kind, item);
     }
 
     fn write_credentials(&self, _url: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {

@@ -1851,6 +1851,37 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn test_glyphs_left_of_the_window_keep_their_subpixel_position(cx: &mut TestAppContext) {
+        test_glyph_scenes(cx, |window, _| {
+            let scale = window.scale_factor();
+            for quarter in 0..4 {
+                let device_x = quarter as f32 / 4. - 2.;
+                window.clear_painted_scene();
+                for x in [device_x, device_x + 10.] {
+                    window
+                        .paint_glyph(
+                            point(px(x / scale), px(14.)),
+                            FontId(1),
+                            GlyphId(1),
+                            px(16.),
+                            black(),
+                        )
+                        .unwrap();
+                }
+                let sprites = &window.flatten_painted_scene().monochrome_sprites;
+                assert_eq!(sprites.len(), 2);
+                let (left, right) = (&sprites[0], &sprites[1]);
+                assert_eq!(left.tile, right.tile, "device_x={device_x}");
+                assert_eq!(
+                    right.bounds.origin.x.0 - left.bounds.origin.x.0,
+                    10.,
+                    "device_x={device_x}"
+                );
+            }
+        });
+    }
+
     #[gpui::property_test]
     fn row_culling_preserves_masked_sprites(
         cx: &mut TestAppContext,

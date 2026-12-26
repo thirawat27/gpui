@@ -83,10 +83,29 @@ jobs:
 
       - name: Install website dependencies
         run: pnpm install --frozen-lockfile
-      - name: Build the browser demo
+      - name: Prepare the browser demo
+        id: demo
         run: |
           rustup target add wasm32-unknown-unknown
-          pnpm demo:build
+          ../script/sync-lockfile demos/counter
+          # Even the counter's lockfile includes native backends. Only rotate
+          # the cache when its Wasm dependencies or the Rust toolchain change.
+          cd demos/counter
+          deps=$(cargo tree --locked --target wasm32-unknown-unknown -e normal,build --prefix none --format '{p} {f}' | sha256sum)
+          echo "deps=${deps%% *}" >> "$GITHUB_OUTPUT"
+      # Always rebuild from the checkout; never cache the site's public assets.
+      - name: Restore the counter's Cargo build
+        id: counter
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &counter_cache
+          path: website/demos/counter/target
+          key: wasm-counter-${{ hashFiles('rust-toolchain.toml') }}-${{ steps.demo.outputs.deps }}
+      - name: Build the browser demo
+        run: pnpm demo:build:locked
+      - name: Save the counter's Cargo build
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.counter.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *counter_cache
       - name: Build and check the site and docs
         env:
           GITHUB_PERSONAL_ACCESS_TOKEN: ${{ github.token }}

@@ -1,4 +1,4 @@
-use gpui::{Modifiers, TouchId};
+use gpui::{Modifiers, ScrollDelta, TouchId, point, px};
 use gpui_util::collections::FxHashMap;
 
 #[derive(Default)]
@@ -37,6 +37,19 @@ pub(crate) fn keystroke_modifiers(key: &str, mut modifiers: Modifiers) -> Modifi
     modifiers
 }
 
+/// Converts a DOM `WheelEvent`'s deltas, which are positive when scrolling down
+/// or right, using its `deltaMode` as the unit.
+pub(crate) fn wheel_scroll_delta(delta_mode: u32, delta_x: f32, delta_y: f32) -> ScrollDelta {
+    const DOM_DELTA_LINE: u32 = 1;
+    const DOM_DELTA_PAGE: u32 = 2;
+
+    match delta_mode {
+        DOM_DELTA_LINE => ScrollDelta::Lines(point(-delta_x, -delta_y)),
+        DOM_DELTA_PAGE => ScrollDelta::Pages(point(-delta_x, -delta_y)),
+        _ => ScrollDelta::Pixels(point(px(-delta_x), px(-delta_y))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -55,6 +68,22 @@ mod tests {
         let reused = touch_ids.start(7).expect("reused pointer touch id");
         assert_ne!(reused, first);
         assert_ne!(reused, concurrent);
+    }
+
+    #[test]
+    fn wheel_delta_mode_selects_the_scroll_unit() {
+        assert!(matches!(
+            wheel_scroll_delta(0, 3., -4.),
+            ScrollDelta::Pixels(delta) if delta == point(px(-3.), px(4.))
+        ));
+        assert!(matches!(
+            wheel_scroll_delta(1, 3., -4.),
+            ScrollDelta::Lines(delta) if delta == point(-3., 4.)
+        ));
+        assert!(matches!(
+            wheel_scroll_delta(2, 0.5, -1.),
+            ScrollDelta::Pages(delta) if delta == point(-0.5, 1.)
+        ));
     }
 
     #[test]

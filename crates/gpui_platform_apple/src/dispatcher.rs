@@ -1,7 +1,5 @@
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier};
-use gpui::{
-    ActivityGuard, PlatformDispatcher, Priority, RunnableMeta, RunnableVariant, ThreadPriority,
-};
+use gpui::{ActivityGuard, PlatformDispatcher, Priority, RunnableVariant, ThreadPriority};
 use gpui_util::ResultExt;
 use mach2::{
     kern_return::KERN_SUCCESS,
@@ -14,7 +12,6 @@ use mach2::{
     },
 };
 
-use async_task::Runnable;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::{NSActivityOptions, NSObjectProtocol, NSProcessInfo, NSString, NSThread};
 use std::{ffi::c_void, ptr::NonNull, time::Duration};
@@ -212,8 +209,7 @@ fn set_audio_thread_priority() -> anyhow::Result<()> {
 }
 
 extern "C" fn trampoline(context: *mut c_void) {
-    let runnable =
-        unsafe { Runnable::<RunnableMeta>::from_raw(NonNull::new_unchecked(context as *mut ())) };
+    let runnable = unsafe { RunnableVariant::from_raw(NonNull::new_unchecked(context as *mut ())) };
 
     let location = runnable.metadata().location;
     let spawned = runnable.metadata().spawned;

@@ -18,6 +18,14 @@ pub fn application() -> gpui::Application {
     gpui::Application::with_platform(current_platform(false))
 }
 
+/// Returns an app that runs without a display server or GPU.
+///
+/// On Linux, macOS and Windows, its windows lay out, shape text and run frames on a timer, but
+/// show nothing and receive no input from the system. Send them input with
+/// [`gpui::Window::dispatch_event`]. iOS and the web have no headless mode and open real windows.
+///
+/// On Linux and FreeBSD, enable the `text-system`, `wayland` or `x11` feature to shape text. Without
+/// them, every character has the same width.
 pub fn headless() -> gpui::Application {
     gpui::Application::with_platform(current_platform(true))
 }
@@ -82,6 +90,29 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     }
 }
 
+/// Returns a platform for `gpui::VisualTestAppContext`, which opens native windows without
+/// running the platform's event loop.
+///
+/// # Panics
+///
+/// Panics if this process can't show windows, for example without a Wayland or X11 display on
+/// Linux and FreeBSD.
+#[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+pub fn visual_test_platform() -> Rc<dyn Platform> {
+    cfg_select! {
+        target_os = "windows" => Rc::new(
+            gpui_platform_windows::WindowsPlatform::connected_for_visual_test()
+                .expect("failed to initialize Windows platform"),
+        ),
+        all(
+            any(target_os = "linux", target_os = "freebsd"),
+            not(target_env = "ohos")
+        ) => gpui_platform_linux::visual_test_platform(),
+        // Apple platforms can open windows without connecting first.
+        _ => current_platform(false),
+    }
+}
+
 /// Returns the current platform's [`current_text_system`] for benchmark contexts, built once
 /// per thread and shared by every context on it.
 #[cfg(feature = "bench-support")]
@@ -95,8 +126,7 @@ pub fn bench_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
 /// Returns a new instance of the current platform's real text system, built without a
 /// [`Platform`].
 ///
-/// Headless platforms may shape no text, and the macOS platform can only be created on the main
-/// thread, so tests and benchmarks that exercise text shaping use this instead of
+/// The macOS platform can only be created on the main thread, so tests and benchmarks that exercise text shaping use this instead of
 /// `current_platform(true).text_system()`.
 #[cfg(feature = "text-system")]
 pub fn current_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {

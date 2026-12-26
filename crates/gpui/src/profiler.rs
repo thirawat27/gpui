@@ -1,5 +1,16 @@
 //! Profiling utilities for task, frame, and thread performance tracking.
 
+mod actions;
+#[cfg(feature = "profiler")]
+pub mod hang;
+#[cfg(feature = "profiler")]
+pub mod journal;
+
+pub use actions::{ActionStatistics, ActionTiming, take_action_stats};
+
+#[cfg(feature = "profiler")]
+use crate::{Action, App, WindowId};
+use crate::{SharedString, TasksIncluded};
 #[cfg(feature = "profiler")]
 use gpui_scheduler::Clock;
 use gpui_scheduler::{Instant, SpawnTime};
@@ -7,6 +18,7 @@ use gpui_util::collections::FxHashMap;
 #[cfg(feature = "profiler")]
 use hdrhistogram::Histogram;
 use itertools::Itertools;
+use serde::{Deserialize, Serialize};
 #[cfg(feature = "profiler")]
 use smallvec::SmallVec;
 use std::{
@@ -20,15 +32,6 @@ use std::{
     thread::ThreadId,
     time::Duration,
 };
-
-mod actions;
-#[cfg(feature = "profiler")]
-pub mod hang;
-#[cfg(feature = "profiler")]
-pub mod journal;
-pub use actions::{ActionStatistics, ActionTiming, take_action_stats};
-
-use serde::{Deserialize, Serialize};
 
 /// The system clock, for profiling outside an app, where there's no
 /// scheduler clock to read.
@@ -50,10 +53,6 @@ impl Clock for SystemClock {
         Instant::now()
     }
 }
-
-#[cfg(feature = "profiler")]
-use crate::{Action, App, WindowId};
-use crate::{SharedString, TasksIncluded};
 
 #[cfg(feature = "profiler")]
 #[doc(hidden)]

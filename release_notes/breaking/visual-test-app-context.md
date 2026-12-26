@@ -19,8 +19,10 @@ These changes apply to offscreen macOS windows, not the simulated
   `cx.application_handle().foreground_executor().spawn(future)`.
 - Import `gpui::AppContext` to keep calling `cx.update_window(...)` and
   `cx.read_global(...)`.
-- Import `gpui::Platform` and call `cx.platform().read_from_clipboard()` or
-  `cx.platform().write_to_clipboard(item)` for clipboard access.
+- Import `gpui::{ClipboardKind, Platform}` and call
+  `cx.platform().read_clipboard(ClipboardKind::Standard)` or
+  `cx.platform().write_clipboard(ClipboardKind::Standard, item)` for clipboard
+  access.
 - Input and action dispatch now panic if the window has closed instead of
   silently skipping the event. Screenshot capture still returns an error.
 - Pointer input, actions and screenshots redraw dirty windows first so they

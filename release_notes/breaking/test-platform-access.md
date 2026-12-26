@@ -7,9 +7,10 @@ inspection instead of forwarding methods on the app context.
 For platform-wide operations such as dialogs, display changes, system
 notifications and restart expectations, insert `platform()`
 before the existing method name. For example, replace `cx.opened_url()` with
-`cx.platform().opened_url()`. For clipboard access, import `gpui::Platform as _`
-and call `cx.platform().read_from_clipboard()` or
-`cx.platform().write_to_clipboard(item)`.
+`cx.platform().opened_url()`. For clipboard access, import
+`gpui::{ClipboardKind, Platform as _}` and call
+`cx.platform().read_clipboard(ClipboardKind::Standard)` or
+`cx.platform().write_clipboard(ClipboardKind::Standard, item)`.
 
 For window-specific operations, look up the window first and drop `window_`
 from the simulation method name. For example, replace

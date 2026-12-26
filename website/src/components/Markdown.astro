@@ -5,7 +5,7 @@
     "prose-h1:text-3xl prose-h2:text-xl prose-h3:text-base prose-h4:text-sm/7",
     "prose-headings:font-normal",
     "prose-h2:border-b prose-h2:pb-2",
-    "prose-pre:overflow-x-auto prose-pre:overscroll-x-contain prose-pre:rounded-sm prose-pre:border prose-pre:p-4",
+    "prose-pre:overflow-x-auto prose-pre:overscroll-x-contain prose-pre:rounded-sm prose-pre:p-4",
     "prose-ul:ps-6 prose-ol:ps-6 prose-li:ps-3 prose-hr:my-8",
     "prose-a:text-link [&_[data-example]_a]:text-link",
   ]}
@@ -14,6 +14,44 @@
 </div>
 
 <style is:global>
+  [data-markdown-prose] figure[data-rehype-pretty-code-figure] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    background-color: light-dark(var(--color-white), var(--color-neutral-950));
+    border: 1px solid var(--site-border);
+    border-radius: var(--radius-sm);
+
+    /* The scroll mask would clip the pre's focus outline. */
+    &:has(> pre:focus-visible) {
+      outline: 2px solid currentColor;
+      outline-offset: 3px;
+    }
+
+    & > pre:focus-visible {
+      outline: none;
+    }
+  }
+
+  @supports (animation-timeline: scroll(self x)) {
+    [data-markdown-prose] figure[data-rehype-pretty-code-figure] > pre {
+      /* Keep Lightning CSS from folding the timeline into an invalid shorthand.
+         https://github.com/parcel-bundler/lightningcss/issues/1369 */
+      animation-name: code-overflow;
+      animation-timing-function: step-end;
+      animation-fill-mode: both;
+      animation-timeline: scroll(self x);
+    }
+
+    @keyframes code-overflow {
+      from {
+        mask-image: linear-gradient(to left, transparent, black 1.5rem);
+      }
+      to {
+        mask-image: none;
+      }
+    }
+  }
+
   [data-markdown-prose] :not(pre) > code:not(:where(.not-prose, .not-prose *)) {
     background-color: light-dark(
       var(--color-neutral-200),

@@ -8,6 +8,9 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 - When a bug lives in a dependency (wgpu, Swash, cosmic-text, ...), fix or
   report it upstream rather than working around it in GPUI. If GPUI needs a
   workaround until the upstream fix ships, link the upstream issue next to it.
+- In GPUI, re-export items from other crates only in `crates/gpui/src/gpui.rs`.
+  Other modules import them privately and re-export only their own submodules,
+  in one block between the `mod` declarations and the private imports.
 - When renaming or removing public API, prefer a deprecated alias for one
   release unless preserving compatibility would change the final API design.
   Follow the [deprecation and migration rules](release_notes/README.md#deprecations).
