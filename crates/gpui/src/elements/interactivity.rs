@@ -1832,10 +1832,6 @@ pub enum HoverListenerMode {
 
 impl HoverListenerMode {
     fn is_hovered(self, hitbox: &Hitbox, window: &Window) -> bool {
-        // The last touch position stays the mouse position after the finger lifts.
-        if window.last_input_was_touch() {
-            return false;
-        }
         match self {
             Self::InputModalityAware => hitbox.is_hovered(window),
             Self::InputModalityIndependent => hitbox.id.is_hovered_ignoring_last_input(window),
@@ -4579,18 +4575,25 @@ mod tests {
     }
 
     #[gpui::test]
-    fn tap_does_not_leave_hover_listeners_hovered(cx: &mut TestAppContext) {
+    fn touch_gestures_do_not_leave_hover_listeners_hovered(cx: &mut TestAppContext) {
+        // Away from the origin, where the simulated mouse starts.
+        const ON_TARGET: Point<Pixels> = point(px(50.), px(10.));
+
         fn check<V: Render>(
             cx: &mut TestAppContext,
             hover_transitions: Rc<RefCell<Vec<bool>>>,
+            touch_path: &[Point<Pixels>],
             view: V,
         ) {
             let window = AnyWindowHandle::from(cx.add_window(|_, _| view));
-            // Away from the origin, where the simulated mouse starts.
-            let position = point(px(50.), px(10.));
+            let started = touch_path
+                .first()
+                .map(|start| (TouchPhase::Started, *start));
+            let moved = touch_path.iter().skip(1).map(|to| (TouchPhase::Moved, *to));
+            let ended = touch_path.last().map(|end| (TouchPhase::Ended, *end));
             cx.update_window(window, |_, window, cx| {
-                window.draw(cx).clear(cx);
-                for phase in [TouchPhase::Started, TouchPhase::Ended] {
+                window.draw(cx);
+                for (phase, position) in started.into_iter().chain(moved).chain(ended) {
                     window.dispatch_event(
                         TouchEvent {
                             id: TouchId(1),
@@ -4604,33 +4607,44 @@ mod tests {
                         cx,
                     );
                 }
-                window.draw(cx).clear(cx);
+                window.draw(cx);
             })
             .unwrap();
             cx.run_until_parked();
             assert_eq!(*hover_transitions.borrow(), [] as [bool; 0]);
 
-            // The mouse still hovers the element from the same position.
+            // Input from another device doesn't bring the touch back.
+            cx.simulate_keystrokes(window, "a");
+            cx.update_window(window, |_, window, cx| window.draw(cx))
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(*hover_transitions.borrow(), [] as [bool; 0]);
+
+            // The mouse still hovers the element.
             cx.update_window(window, |_, window, cx| {
-                window.dispatch_mouse_move(position, cx);
+                window.dispatch_mouse_move(ON_TARGET, cx);
             })
             .unwrap();
             assert_eq!(*hover_transitions.borrow(), [true]);
         }
 
-        let hover_transitions = Rc::new(RefCell::new(Vec::new()));
-        let view = HoverListenerLayoutTestView {
-            target_left: px(40.),
-            hover_transitions: hover_transitions.clone(),
-        };
-        check(cx, hover_transitions, view);
+        let tap: &[_] = &[ON_TARGET];
+        let pan: &[_] = &[ON_TARGET, point(px(50.), px(60.)), ON_TARGET];
+        for touch_path in [tap, pan] {
+            let hover_transitions = Rc::new(RefCell::new(Vec::new()));
+            let view = HoverListenerLayoutTestView {
+                target_left: px(40.),
+                hover_transitions: hover_transitions.clone(),
+            };
+            check(cx, hover_transitions, touch_path, view);
 
-        let hover_transitions = Rc::new(RefCell::new(Vec::new()));
-        let view = HoverListenerModeLayoutTestView {
-            target_left: px(40.),
-            hover_transitions: hover_transitions.clone(),
-        };
-        check(cx, hover_transitions, view);
+            let hover_transitions = Rc::new(RefCell::new(Vec::new()));
+            let view = HoverListenerModeLayoutTestView {
+                target_left: px(40.),
+                hover_transitions: hover_transitions.clone(),
+            };
+            check(cx, hover_transitions, touch_path, view);
+        }
     }
 
     #[gpui::test]

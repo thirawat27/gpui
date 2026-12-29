@@ -6777,6 +6777,10 @@ impl Window {
                 }
             }
         }
+        // A touch doesn't hover, so its position must not be hit-tested once the
+        // gesture's listeners have run.
+        self.pointer.leave();
+        self.mouse_hit_test = HitTest::default();
     }
 
     fn schedule_long_press_timer(&mut self, cx: &mut App) {
