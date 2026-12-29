@@ -486,9 +486,14 @@ impl StyledText {
         runs: &mut Vec<TextRun>,
         overrides: &[(Range<usize>, SharedString)],
     ) {
+        if overrides.is_empty() {
+            return;
+        }
+        let old_runs = mem::take(runs);
+        runs.reserve(old_runs.len());
         let mut overrides = overrides.iter().peekable();
         let mut offset = 0;
-        for run in mem::take(runs) {
+        for run in old_runs {
             if run.len == 0 {
                 runs.push(run);
                 continue;
@@ -496,7 +501,7 @@ impl StyledText {
             let run_end = offset + run.len;
             while offset < run_end {
                 while overrides
-                    .next_if(|(range, _)| range.end <= offset)
+                    .next_if(|(range, _)| range.is_empty() || range.end <= offset)
                     .is_some()
                 {}
                 let (piece_end, family) = match overrides.peek() {
@@ -1960,6 +1965,8 @@ mod tests {
                 vec![family("A", red(4)), family("A", blue(4)), red(2)],
             ),
             (vec![red(4)], vec![], vec![red(4)]),
+            // Empty override inside a run doesn't split it.
+            (vec![red(10)], vec![(3..3, "A")], vec![red(10)]),
             // Empty text has one empty run.
             (vec![red(0)], vec![], vec![red(0)]),
         ] {
