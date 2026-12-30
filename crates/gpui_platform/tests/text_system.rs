@@ -44,6 +44,9 @@ const FORMAT_13_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestForm
 /// Has a glyph for "x" but none for "m", and 1024 units per em. See
 /// `crates/gpui/test_fonts/make_test_without_m_font.py`.
 const WITHOUT_M_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestWithoutM.ttf");
+/// Has no space, and a `.notdef` without width, as some icon fonts do. See
+/// `crates/gpui/test_fonts/make_test_without_space_font.py`.
+const WITHOUT_SPACE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestWithoutSpace.ttf");
 
 /// Whether a text system applies an OpenType feature when the font doesn't mention it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1288,6 +1291,30 @@ fn tabs_advance_to_the_next_four_space_stop() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Icon fonts such as Codicon have no space to measure a tab by. They still shape the characters
+/// they cover.
+#[test]
+fn fonts_without_a_space_shape_their_characters() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(WITHOUT_SPACE_FONT)])?;
+    let font_id = text_system.font_id(&font("GpuiTestWithoutSpace"))?;
+
+    let layout = text_system.layout_line("mx", px(10.), &[FontRun { font_id, len: 2 }]);
+
+    let glyphs = layout
+        .runs
+        .iter()
+        .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.id))
+        .collect::<Vec<_>>();
+    assert_eq!(glyphs, [GlyphId(1), GlyphId(2)]);
+    assert!(
+        (layout.width - px(12.)).abs() < px(0.01),
+        "{:?}",
+        layout.width
+    );
     Ok(())
 }
 

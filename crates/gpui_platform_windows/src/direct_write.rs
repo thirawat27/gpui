@@ -691,7 +691,9 @@ impl DirectWriteState {
                     interval
                 }
             };
-            Some(interval)
+            // Icon fonts can lack a space and give `.notdef` no width. DirectWrite rejects a tab
+            // stop of zero, so keep its default for them.
+            (interval > Pixels::ZERO).then_some(interval)
         } else {
             None
         };
