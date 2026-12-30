@@ -431,8 +431,10 @@ fn convert_dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
             colors_used
         })
         .checked_mul(4)?
-    } else if compression == 3 {
-        12 // BI_BITFIELDS
+    } else if compression == 3 && header_size == 40 {
+        // BI_BITFIELDS puts three channel masks after a BITMAPINFOHEADER. Later header versions
+        // contain them.
+        12
     } else {
         0
     };
@@ -736,6 +738,34 @@ mod tests {
         dib[32..36].copy_from_slice(&1u32.to_le_bytes());
         dib[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(convert_dib_to_bmp(&dib).is_none());
+    }
+
+    #[test]
+    fn dib_channel_masks_follow_only_the_40_byte_header() {
+        // A 1x1 image with BI_BITFIELDS. The masks sit at offset 40 in every header version: after
+        // BITMAPINFOHEADER, and inside BITMAPV4HEADER and BITMAPV5HEADER.
+        for (header_size, pixel_offset) in [(40u32, 52), (108, 108), (124, 124)] {
+            let mut dib = vec![0u8; pixel_offset + 4];
+            dib[0..4].copy_from_slice(&header_size.to_le_bytes());
+            dib[4..8].copy_from_slice(&1u32.to_le_bytes());
+            dib[8..12].copy_from_slice(&1u32.to_le_bytes());
+            dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+            dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+            dib[16..20].copy_from_slice(&3u32.to_le_bytes());
+            for (index, mask) in [0x00ff_0000u32, 0x0000_ff00, 0x0000_00ff]
+                .iter()
+                .enumerate()
+            {
+                dib[40 + index * 4..][..4].copy_from_slice(&mask.to_le_bytes());
+            }
+            dib[pixel_offset..].copy_from_slice(&[30, 20, 10, 0]);
+
+            let bmp = convert_dib_to_bmp(&dib).unwrap();
+            let pixels = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
+                .unwrap_or_else(|error| panic!("{header_size}-byte header: {error}"))
+                .into_rgb8();
+            assert_eq!(pixels.as_raw(), &[10, 20, 30], "{header_size}-byte header");
+        }
     }
 
     #[test]
